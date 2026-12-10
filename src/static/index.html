@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab A2T Studio · 云端语音转文字与审校工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">🎙️</div>
+      <div>
+        <div class="brand-title">Colab A2T Studio</div>
+        <div class="brand-sub">FunASR 云端高精度语音转文字 · 说话人分离 · 交互审校</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="engineBadge" class="pill pill-muted">检测引擎中...</span>
+      <span id="runtimeBadge" class="pill pill-muted">活跃运行时: 0</span>
+      <button id="btnRefreshAccounts" class="btn btn-ghost" title="刷新账号状态与 CCU 余额">🔄 刷新账号</button>
+      <button id="btnStopAllRuntimes" class="btn btn-ghost" title="释放全部云端运行时止费">🛑 释放全部运行时</button>
+      <button id="btnOpenHotwords" class="btn btn-ghost">📝 热词本 <span id="hotwordsBadge" class="mini-badge">0</span></button>
+      <button id="btnBindAccount" class="btn btn-primary">+ 绑定 Google 账号</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Task Config & History -->
+    <aside class="sidebar">
+      <section class="card">
+        <div class="card-head">
+          <h2>1. 选择音视频文件</h2>
+          <button id="btnPickFiles" class="btn btn-primary btn-sm">📂 选择本地文件</button>
+        </div>
+        <div id="dropZone" class="drop-zone">
+          <div class="drop-icon">🎵</div>
+          <div class="drop-text">拖拽音视频或 .zip 到此处，或点击上方「选择本地文件」</div>
+          <div class="drop-hint">支持 WAV / M4A / MP3 / FLAC / MP4 / MKV / ZIP（多文件自动打包提速）</div>
+          <input id="fileInputHidden" type="file" multiple hidden accept=".wav,.m4a,.mp3,.flac,.ogg,.aac,.opus,.mp4,.mkv,.mov,.webm,.avi,.zip" />
+        </div>
+        <div id="selectedFilesList" class="file-list"></div>
+        <div id="routePreviewBar" class="route-preview hidden"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>2. 算力模式与账号（Free/Pro 硬隔离）</h2>
+        </div>
+        <div class="mode-tabs">
+          <button id="tabModeFree" class="mode-tab active" data-mode="free">🆓 免费模式（零扣费）</button>
+          <button id="tabModePro" class="mode-tab" data-mode="pro">⚡ Pro 付费模式</button>
+        </div>
+
+        <div id="freeOptionsBox" class="option-block">
+          <label class="field-label">免费硬件路由策略</label>
+          <select id="selFreeStrategy" class="select">
+            <option value="auto">智能路由（≤15分钟优先 CPU，>15分钟优先 T4 + 503 自动回退 CPU）</option>
+            <option value="cpu">强制免费 CPU（0 排队免抢卡，支持指定单号稳定跑）</option>
+            <option value="t4">优先免费 T4 GPU（极速，满载自动降级 CPU）</option>
+          </select>
+          <label class="check-row">
+            <input id="chkKeepFreeWarm" type="checkbox" checked />
+            <span>转写完成后保留免费热机（续转下一批免重装依赖）</span>
+          </label>
+        </div>
+
+        <div id="proOptionsBox" class="option-block hidden">
+          <label class="field-label">Pro GPU 规格</label>
+          <select id="selProGpu" class="select">
+            <option value="T4">NVIDIA T4（性价比高，RTF ~0.07）</option>
+            <option value="L4">NVIDIA L4（高速，RTF ~0.05，不可用自动回退 T4）</option>
+            <option value="A100">NVIDIA A100（超大批次极速）</option>
+          </select>
+          <label class="check-row">
+            <input id="chkProAutoStop" type="checkbox" checked />
+            <span>完片立即停机止费（取消勾选则进入 3 分钟宽限期自动停机）</span>
+          </label>
+        </div>
+
+        <div class="option-block">
+          <div class="field-head">
+            <label class="field-label">可用账号（勾选 1 个指定单号，勾选多个自动并发分片）</label>
+          </div>
+          <div id="accountsContainer" class="accounts-list">
+            <div class="hint">正在加载账号...</div>
+          </div>
+        </div>
+
+        <div class="option-block">
+          <label class="check-row">
+            <input id="chkUseSpk" type="checkbox" checked />
+            <span>启用说话人分离（cam++，适合会议/访谈；单人独白关闭可提速）</span>
+          </label>
+          <label class="check-row">
+            <input id="chkParallelAccounts" type="checkbox" checked />
+            <span>多文件时按勾选账号均衡并发转写</span>
+          </label>
+        </div>
+
+        <button id="btnStartJob" class="btn btn-accent btn-lg btn-block">🚀 开始云端转写</button>
+      </section>
+
+      <section class="card history-card">
+        <div class="card-head">
+          <h2>历史任务</h2>
+          <span id="jobsCountHint" class="hint">0 条</span>
+        </div>
+        <div id="jobsHistoryList" class="jobs-list">
+          <div class="hint">暂无转写任务</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right Column: Progress & Interactive Review Studio -->
+    <section class="main-panel">
+      <div class="panel-tabs">
+        <button id="tabViewMonitor" class="panel-tab active" data-view="monitor">📊 实时进度与日志</button>
+        <button id="tabViewReview" class="panel-tab" data-view="review">✍️ 交互式成品审校台</button>
+        <div class="panel-tab-spacer"></div>
+        <button id="btnOpenOutputDir" class="btn btn-ghost btn-sm hidden">📁 打开输出目录</button>
+        <button id="btnCancelJob" class="btn btn-danger btn-sm hidden">⏹️ 中止任务</button>
+      </div>
+
+      <!-- Monitor View -->
+      <div id="viewMonitor" class="panel-body">
+        <div id="jobSummaryCard" class="summary-card">
+          <div class="summary-top">
+            <div>
+              <div id="jobTitleText" class="summary-title">尚未选择任务</div>
+              <div id="jobMetaText" class="summary-meta">在左侧添加音视频并点击「开始云端转写」，或点击左侧历史任务查看结果。</div>
+            </div>
+            <span id="jobStatusBadge" class="pill pill-muted">空闲</span>
+          </div>
+          <div class="progress-wrap">
+            <div class="progress-track">
+              <div id="jobProgressBar" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <div class="progress-info">
+              <span id="jobStageText">等待启动</span>
+              <span id="jobEtaText">--</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="log-card">
+          <div class="log-toolbar">
+            <span class="log-title">运行日志</span>
+            <div class="log-actions">
+              <label class="check-inline">
+                <input id="chkLogPlain" type="checkbox" checked />
+                <span>大白话解读</span>
+              </label>
+              <button id="btnPauseScroll" class="btn btn-ghost btn-xs">⏸️ 暂停滚底</button>
+              <button id="btnCopyLogs" class="btn btn-ghost btn-xs">📋 一键复制全部日志</button>
+            </div>
+          </div>
+          <div id="jobLogsPre" class="log-viewer">
+            <div class="hint">等待任务日志输出...</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Review Studio View -->
+      <div id="viewReview" class="panel-body hidden">
+        <div id="reviewEmptyState" class="empty-state">
+          <div class="empty-icon">🎧</div>
+          <div>选择一个已完成的转写任务后，可在此边听原声边点击时间戳审校、批量重命名说话人并导出多格式文稿。</div>
+        </div>
+
+        <div id="reviewWorkspace" class="review-workspace hidden">
+          <div id="reviewFileTabs" class="file-tabs"></div>
+
+          <div class="player-bar">
+            <div id="mediaContainer" class="media-container"></div>
+            <div class="player-controls">
+              <label class="hint">倍速</label>
+              <select id="selPlaybackRate" class="select select-xs">
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
+              </select>
+              <input id="inpSearchTranscript" class="input input-sm" type="search" placeholder="搜索文稿关键词..." />
+              <div class="export-group">
+                <span class="hint">导出:</span>
+                <button class="btn btn-ghost btn-xs btn-export" data-fmt="txt">TXT</button>
+                <button class="btn btn-ghost btn-xs btn-export" data-fmt="srt">SRT</button>
+                <button class="btn btn-ghost btn-xs btn-export" data-fmt="vtt">VTT</button>
+                <button class="btn btn-ghost btn-xs btn-export" data-fmt="md">MD</button>
+                <button class="btn btn-ghost btn-xs btn-export" data-fmt="json">JSON</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="speakerRenameBar" class="speaker-bar hidden">
+            <div class="speaker-bar-head">
+              <span>🗣️ 说话人一键批量重命名</span>
+              <button id="btnSaveReview" class="btn btn-primary btn-xs">💾 保存审校修订</button>
+            </div>
+            <div id="speakerInputsWrap" class="speaker-inputs"></div>
+          </div>
+
+          <div id="segmentsContainer" class="segments-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal: Hotwords Editor -->
+  <div id="modalHotwords" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>📝 专属热词本（提高专有名词/人名识别率）</h3>
+        <button class="btn btn-ghost btn-xs modal-close" data-close="modalHotwords">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint">每行填写一个热词，以 <code>#</code> 开头的注释行会自动忽略。保存后将自动注入后续所有转写任务。</p>
+        <textarea id="txtHotwords" class="textarea" rows="10" placeholder="每行一个热词..."></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost modal-close" data-close="modalHotwords">取消</button>
+        <button id="btnSaveHotwords" class="btn btn-primary">💾 保存热词本</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Bind Google Account -->
+  <div id="modalBindAccount" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>🔗 绑定 Google Colab 账号</h3>
+        <button class="btn btn-ghost btn-xs modal-close" data-close="modalBindAccount">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label class="field-label">账号别名（如 personal / free2，留空自动按邮箱生成）</label>
+          <input id="inpAccountHint" class="input" type="text" placeholder="可选别名" />
+        </div>
+        <div class="form-row">
+          <button id="btnStartOAuth" class="btn btn-primary">🌐 1. 打开浏览器授权登录</button>
+        </div>
+        <div id="oauthLinkBox" class="oauth-box hidden">
+          <div class="hint">若浏览器未自动打开，请复制以下链接手动访问：</div>
+          <a id="oauthUrlAnchor" href="#" target="_blank" rel="noopener noreferrer" class="oauth-link"></a>
+        </div>
+        <div class="form-row">
+          <label class="field-label">2. 粘贴授权完成后页面显示的 Authorization Code</label>
+          <input id="inpOAuthCode" class="input" type="text" placeholder="粘贴授权码..." />
+        </div>
+        <div id="oauthStatusMsg" class="hint"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost modal-close" data-close="modalBindAccount">关闭</button>
+        <button id="btnFinishOAuth" class="btn btn-accent">✅ 完成绑定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Conflict Guard -->
+  <div id="modalConflict" class="modal hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3>⚠️ 检测到进行中的任务</h3>
+      </div>
+      <div class="modal-body">
+        <p id="conflictMsgText"></p>
+      </div>
+      <div class="modal-foot">
+        <button id="btnConflictCancel" class="btn btn-primary">取消（保留原任务）</button>
+        <button id="btnConflictProceed" class="btn btn-ghost">确认并行发起</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

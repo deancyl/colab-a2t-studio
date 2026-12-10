@@ -1,0 +1,13 @@
+# Virtual env & Python cache
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime local data, tokens, logs, dist builds
+data/
+logs/
+dist/
+*.lnk
+.DS_Store
+Thumbs.db

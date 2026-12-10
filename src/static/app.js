@@ -1,0 +1,868 @@
+(function () {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    config: {},
+    accounts: [],
+    runtimes: [],
+    mode: "free",
+    selectedAccounts: new Set(),
+    pickedFiles: [],
+    jobs: [],
+    activeJobId: "",
+    activeJob: null,
+    activeView: "monitor",
+    reviewItems: [],
+    reviewFileKey: "",
+    reviewSpeakerMap: {},
+    reviewTextOverrides: {},
+    logPlain: true,
+    logScrollPaused: false,
+    renderedLogJobId: "",
+    renderedLogPlain: true,
+    renderedLogCount: 0,
+    loginFlowId: "",
+    pendingJobPayload: null,
+    toastTimer: null,
+  };
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, opts);
+    let data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (!res.ok) {
+      const err = new Error((data && (data.detail || data.error)) || `请求失败 (${res.status})`);
+      err.status = res.status;
+      err.payload = data;
+      throw err;
+    }
+    return data || {};
+  }
+
+  function toast(msg, ms = 2800) {
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = String(msg || "");
+    el.classList.remove("hidden");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtDur(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function fmtMs(ms) {
+    return fmtDur(Math.floor(Math.max(0, Number(ms || 0)) / 1000));
+  }
+
+  function translateLog(line) {
+    let s = String(line || "");
+    if (!state.logPlain) return s;
+    if (/503|service unavailable/i.test(s)) s += "（解读：Google 免费机房暂满，正在自动切换账号或降级 CPU）";
+    else if (/412|too many/i.test(s)) s += "（解读：该账号已有活跃实例，已避让保护防止冲突）";
+    else if (/429|quota|exhausted/i.test(s)) s += "（解读：当前账号 GPU 额度耗尽，将自动切换或回退 CPU）";
+    else if (/HF_HUB_OFFLINE|offline_cache/i.test(s)) s += "（解读：已命中本机缓存，免重复下载模型）";
+    return s;
+  }
+
+  async function saveConfigPatch(patch) {
+    try {
+      await api("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+    } catch (_) {}
+  }
+
+  function applyModeUI(mode, persist = false) {
+    state.mode = mode === "pro" ? "pro" : "free";
+    $("tabModeFree").classList.toggle("active", state.mode === "free");
+    $("tabModePro").classList.toggle("active", state.mode === "pro");
+    $("freeOptionsBox").classList.toggle("hidden", state.mode !== "free");
+    $("proOptionsBox").classList.toggle("hidden", state.mode !== "pro");
+    renderAccounts();
+    updateRoutePreview();
+    if (persist) saveConfigPatch({ preferred_mode: state.mode });
+  }
+
+  function renderAccounts() {
+    const box = $("accountsContainer");
+    const targetTier = state.mode;
+    const filtered = state.accounts.filter((a) => String(a.tier || "free").toLowerCase() === targetTier);
+
+    if (!filtered.length) {
+      box.innerHTML = `<div class="hint">暂无 ${targetTier === "pro" ? "Pro" : "Free"} 账号，请点击右上角「+ 绑定 Google 账号」。</div>`;
+      return;
+    }
+
+    // Ensure at least one eligible account is checked if current selection has none in this tier
+    const validNames = new Set(filtered.map((a) => a.account));
+    const currentInTier = [...state.selectedAccounts].filter((n) => validNames.has(n));
+    if (!currentInTier.length) {
+      state.selectedAccounts.add(filtered[0].account);
+    }
+
+    box.innerHTML = filtered
+      .map((a) => {
+        const checked = state.selectedAccounts.has(a.account) ? "checked" : "";
+        const badge = targetTier === "pro"
+          ? `<span class="acc-badge pro">Pro · ${Number(a.ccu_balance || 0).toFixed(1)} CCU</span>`
+          : `<span class="acc-badge">Free</span>`;
+        return `
+          <label class="acc-item">
+            <span class="acc-left">
+              <input type="checkbox" class="acc-chk" value="${escapeHtml(a.account)}" ${checked} />
+              <span class="acc-name" title="${escapeHtml(a.email || a.account)}">${escapeHtml(a.account)}</span>
+            </span>
+            ${badge}
+          </label>`;
+      })
+      .join("");
+
+    box.querySelectorAll(".acc-chk").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        if (chk.checked) state.selectedAccounts.add(chk.value);
+        else state.selectedAccounts.delete(chk.value);
+        updateRoutePreview();
+      });
+    });
+  }
+
+  function renderPickedFiles() {
+    const list = $("selectedFilesList");
+    if (!state.pickedFiles.length) {
+      list.innerHTML = "";
+      $("routePreviewBar").classList.add("hidden");
+      return;
+    }
+    list.innerHTML = state.pickedFiles
+      .map((f, idx) => {
+        const durText = f.duration_sec > 0 ? fmtDur(f.duration_sec) : (f.is_zip ? "ZIP 压缩包" : `${f.size_mb} MB`);
+        return `
+          <div class="file-chip">
+            <span class="file-chip-name" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</span>
+            <span class="file-chip-meta">${escapeHtml(durText)}</span>
+            <button class="file-chip-del" data-idx="${idx}" title="移除">✕</button>
+          </div>`;
+      })
+      .join("");
+    list.querySelectorAll(".file-chip-del").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.pickedFiles.splice(Number(btn.dataset.idx), 1);
+        renderPickedFiles();
+        updateRoutePreview();
+      });
+    });
+    updateRoutePreview();
+  }
+
+  async function updateRoutePreview() {
+    const bar = $("routePreviewBar");
+    if (!state.pickedFiles.length) {
+      bar.classList.add("hidden");
+      return;
+    }
+    const sel = [...state.selectedAccounts];
+    try {
+      const res = await api("/api/a2t/plan-route", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          files: state.pickedFiles,
+          mode: state.mode,
+          free_strategy: $("selFreeStrategy").value,
+          pro_gpu: $("selProGpu").value,
+          selected_accounts: sel,
+        }),
+      });
+      const r = res.route || {};
+      const est = r.estimated_sec ? `预计约 ${fmtDur(r.estimated_sec)}` : "";
+      bar.textContent = `${r.reason || ""} ${est ? "· " + est : ""}`;
+      bar.classList.remove("hidden");
+    } catch (_) {
+      bar.classList.add("hidden");
+    }
+  }
+
+  function statusBadgeClass(st) {
+    if (st === "completed") return "pill pill-ok";
+    if (st === "failed" || st === "cancelled") return "pill pill-err";
+    if (["queued", "preparing", "provisioning", "uploading", "transcribing", "downloading"].includes(st)) {
+      return "pill pill-run";
+    }
+    return "pill pill-muted";
+  }
+
+  function statusZh(st) {
+    const map = {
+      queued: "排队中",
+      preparing: "准备中",
+      provisioning: "分配算力",
+      uploading: "上传中",
+      transcribing: "转写中",
+      downloading: "拉取文稿",
+      completed: "已完成",
+      failed: "失败",
+      cancelled: "已取消",
+    };
+    return map[st] || st || "空闲";
+  }
+
+  function renderJobsHistory() {
+    const box = $("jobsHistoryList");
+    $("jobsCountHint").textContent = `${state.jobs.length} 条`;
+    if (!state.jobs.length) {
+      box.innerHTML = `<div class="hint">暂无转写任务</div>`;
+      return;
+    }
+    box.innerHTML = state.jobs
+      .map((j) => {
+        const active = j.job_id === state.activeJobId ? "active" : "";
+        const title = (j.files && j.files.length)
+          ? (j.files.length === 1 ? j.files[0].name : `${j.files[0].name} 等 ${j.files.length} 个文件`)
+          : j.job_id;
+        return `
+          <div class="job-row ${active}" data-jid="${escapeHtml(j.job_id)}">
+            <div class="job-row-top">
+              <span class="file-chip-name" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+              <span class="${statusBadgeClass(j.status)}">${statusZh(j.status)}</span>
+            </div>
+            <div class="job-row-sub">
+              <span>${escapeHtml(j.mode === "pro" ? "Pro" : "Free")} · ${escapeHtml(j.primary_gpu || "CPU")}</span>
+              <span>${Math.round(Number(j.progress_pct || 0))}%</span>
+            </div>
+          </div>`;
+      })
+      .join("");
+    box.querySelectorAll(".job-row").forEach((row) => {
+      row.addEventListener("click", () => selectJob(row.dataset.jid));
+    });
+  }
+
+  function renderLogsIncremental(job) {
+    const viewer = $("jobLogsPre");
+    const logs = (job && Array.isArray(job.logs)) ? job.logs : [];
+    const jid = job ? String(job.job_id || "") : "";
+
+    if (!logs.length) {
+      if (state.renderedLogCount !== 0 || state.renderedLogJobId !== jid) {
+        viewer.replaceChildren();
+        const d = document.createElement("div");
+        d.className = "hint";
+        d.textContent = "等待任务日志输出...";
+        viewer.appendChild(d);
+        state.renderedLogJobId = jid;
+        state.renderedLogCount = 0;
+        state.renderedLogPlain = state.logPlain;
+      }
+      return;
+    }
+
+    const sel = window.getSelection ? window.getSelection() : null;
+    const hasSel = Boolean(sel && !sel.isCollapsed && sel.anchorNode && viewer.contains(sel.anchorNode));
+    const nearBottom = (viewer.scrollHeight - viewer.scrollTop - viewer.clientHeight) <= 32;
+
+    const fullReset = (jid !== state.renderedLogJobId) || (state.logPlain !== state.renderedLogPlain) || (logs.length < state.renderedLogCount);
+    if (fullReset) {
+      viewer.replaceChildren();
+      state.renderedLogCount = 0;
+      state.renderedLogJobId = jid;
+      state.renderedLogPlain = state.logPlain;
+    }
+
+    if (logs.length > state.renderedLogCount) {
+      const frag = document.createDocumentFragment();
+      for (let i = state.renderedLogCount; i < logs.length; i++) {
+        const div = document.createElement("div");
+        div.className = "log-line";
+        div.textContent = translateLog(logs[i]);
+        frag.appendChild(div);
+      }
+      viewer.appendChild(frag);
+      state.renderedLogCount = logs.length;
+      if (!state.logScrollPaused && !hasSel && (nearBottom || fullReset)) {
+        viewer.scrollTop = viewer.scrollHeight;
+      }
+    }
+  }
+
+  function renderActiveJobMonitor() {
+    const job = state.activeJob;
+    if (!job) {
+      $("jobTitleText").textContent = "尚未选择任务";
+      $("jobMetaText").textContent = "在左侧添加音视频并点击「开始云端转写」，或点击左侧历史任务查看结果。";
+      $("jobStatusBadge").className = "pill pill-muted";
+      $("jobStatusBadge").textContent = "空闲";
+      $("jobProgressBar").style.width = "0%";
+      $("jobStageText").textContent = "等待启动";
+      $("jobEtaText").textContent = "--";
+      $("btnCancelJob").classList.add("hidden");
+      $("btnOpenOutputDir").classList.add("hidden");
+      renderLogsIncremental(null);
+      return;
+    }
+
+    const files = job.files || [];
+    const title = files.length === 1 ? files[0].name : `${files[0]?.name || job.job_id}（共 ${files.length} 个文件）`;
+    $("jobTitleText").textContent = title;
+    const accs = (job.assigned_accounts || []).join(", ");
+    $("jobMetaText").textContent = `模式: ${job.mode === "pro" ? "Pro" : "Free"} | 策略: ${job.primary_gpu || "CPU"} | 账号: ${accs} | 说话人分离: ${job.use_spk ? "开" : "关"} | 热词: ${job.hotwords_count || 0}`;
+    $("jobStatusBadge").className = statusBadgeClass(job.status);
+    $("jobStatusBadge").textContent = statusZh(job.status);
+    $("jobProgressBar").style.width = `${Math.min(100, Math.max(0, Number(job.progress_pct || 0)))}%`;
+    $("jobStageText").textContent = job.stage_label || statusZh(job.status);
+    $("jobEtaText").textContent = (job.eta_sec !== null && job.eta_sec !== undefined && job.status !== "completed")
+      ? `预计剩余 ${fmtDur(job.eta_sec)}`
+      : `${Math.round(Number(job.progress_pct || 0))}%`;
+
+    const isRunning = !["completed", "failed", "cancelled"].includes(job.status);
+    $("btnCancelJob").classList.toggle("hidden", !isRunning);
+    $("btnOpenOutputDir").classList.toggle("hidden", job.status !== "completed");
+    renderLogsIncremental(job);
+  }
+
+  async function selectJob(jobId) {
+    state.activeJobId = jobId;
+    renderJobsHistory();
+    try {
+      const res = await api(`/api/a2t/jobs/${encodeURIComponent(jobId)}`);
+      state.activeJob = res.job;
+      renderActiveJobMonitor();
+      if (state.activeJob && state.activeJob.status === "completed") {
+        await loadReviewData(jobId);
+      } else {
+        state.reviewItems = [];
+        renderReviewWorkspace();
+      }
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function loadReviewData(jobId) {
+    try {
+      const res = await api(`/api/a2t/jobs/${encodeURIComponent(jobId)}/result`);
+      state.reviewItems = res.items || [];
+      if (state.reviewItems.length && !state.reviewItems.some((it) => it.file_key === state.reviewFileKey)) {
+        state.reviewFileKey = state.reviewItems[0].file_key;
+      }
+      syncActiveReviewItemState();
+      renderReviewWorkspace();
+    } catch (_) {
+      state.reviewItems = [];
+      renderReviewWorkspace();
+    }
+  }
+
+  function currentReviewItem() {
+    return state.reviewItems.find((it) => it.file_key === state.reviewFileKey) || state.reviewItems[0] || null;
+  }
+
+  function syncActiveReviewItemState() {
+    const it = currentReviewItem();
+    if (!it) {
+      state.reviewSpeakerMap = {};
+      state.reviewTextOverrides = {};
+      return;
+    }
+    state.reviewSpeakerMap = Object.assign({}, it.speaker_map || {});
+    state.reviewTextOverrides = Object.assign({}, it.text_overrides || {});
+  }
+
+  function renderReviewWorkspace() {
+    const empty = $("reviewEmptyState");
+    const ws = $("reviewWorkspace");
+    const item = currentReviewItem();
+    if (!item) {
+      empty.classList.remove("hidden");
+      ws.classList.add("hidden");
+      return;
+    }
+    empty.classList.add("hidden");
+    ws.classList.remove("hidden");
+
+    // File tabs
+    const tabs = $("reviewFileTabs");
+    tabs.innerHTML = state.reviewItems
+      .map((it) => `<button class="file-tab ${it.file_key === item.file_key ? "active" : ""}" data-key="${escapeHtml(it.file_key)}">${escapeHtml(it.title)}</button>`)
+      .join("");
+    tabs.querySelectorAll(".file-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.reviewFileKey = btn.dataset.key;
+        syncActiveReviewItemState();
+        renderReviewWorkspace();
+      });
+    });
+
+    // Media player
+    const mediaBox = $("mediaContainer");
+    if (item.has_media && item.media_url) {
+      const tag = item.is_video ? "video" : "audio";
+      mediaBox.innerHTML = `<${tag} id="reviewMediaEl" controls preload="metadata" src="${escapeHtml(item.media_url)}"></${tag}>`;
+      const mediaEl = $("reviewMediaEl");
+      mediaEl.playbackRate = Number($("selPlaybackRate").value || 1);
+      mediaEl.addEventListener("timeupdate", () => highlightPlayingSegment(mediaEl.currentTime * 1000));
+    } else {
+      mediaBox.innerHTML = `<div class="hint">原始音视频路径不可用，仍可审校文稿与导出。</div>`;
+    }
+
+    // Speaker rename bar
+    const spkBar = $("speakerRenameBar");
+    const spkWrap = $("speakerInputsWrap");
+    if (item.speakers && item.speakers.length) {
+      spkBar.classList.remove("hidden");
+      spkWrap.innerHTML = item.speakers
+        .map((spk) => {
+          const val = state.reviewSpeakerMap[spk] || "";
+          return `
+            <div class="spk-edit-chip">
+              <span class="hint">${escapeHtml(spk)} →</span>
+              <input class="input spk-rename-inp" data-spk="${escapeHtml(spk)}" value="${escapeHtml(val)}" placeholder="输入真实姓名" />
+            </div>`;
+        })
+        .join("");
+      spkWrap.querySelectorAll(".spk-rename-inp").forEach((inp) => {
+        inp.addEventListener("input", () => {
+          const raw = inp.dataset.spk;
+          const v = inp.value.trim();
+          if (v) state.reviewSpeakerMap[raw] = v;
+          else delete state.reviewSpeakerMap[raw];
+          renderSegmentsList();
+        });
+      });
+    } else {
+      spkBar.classList.add("hidden");
+    }
+
+    renderSegmentsList();
+  }
+
+  function renderSegmentsList() {
+    const item = currentReviewItem();
+    const box = $("segmentsContainer");
+    if (!item) return;
+    const kw = ($("inpSearchTranscript").value || "").trim().toLowerCase();
+    const segs = item.segments || [];
+    if (!segs.length) {
+      box.innerHTML = `<div class="card"><div class="seg-text">${escapeHtml(item.full_text || "（无识别内容）")}</div></div>`;
+      return;
+    }
+
+    const html = [];
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      const rawSpk = String(s.speaker || "");
+      const dispSpk = state.reviewSpeakerMap[rawSpk] || rawSpk || "—";
+      const txt = (state.reviewTextOverrides[String(i)] !== undefined) ? state.reviewTextOverrides[String(i)] : String(s.text || "");
+      if (kw && !txt.toLowerCase().includes(kw) && !dispSpk.toLowerCase().includes(kw)) continue;
+      html.push(`
+        <div class="seg-card" data-idx="${i}" data-start="${Number(s.start_ms || 0)}" data-end="${Number(s.end_ms || 0)}">
+          <button class="seg-ts" data-ms="${Number(s.start_ms || 0)}" title="点击跳转播放">${fmtMs(s.start_ms)}</button>
+          <div class="seg-spk" title="${escapeHtml(dispSpk)}">${escapeHtml(dispSpk)}</div>
+          <div class="seg-text" contenteditable="true" data-idx="${i}">${escapeHtml(txt)}</div>
+        </div>`);
+    }
+    box.innerHTML = html.join("") || `<div class="hint">没有匹配「${escapeHtml(kw)}」的片段</div>`;
+
+    box.querySelectorAll(".seg-ts").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mediaEl = $("reviewMediaEl");
+        if (!mediaEl) return;
+        mediaEl.currentTime = Number(btn.dataset.ms || 0) / 1000.0;
+        mediaEl.play().catch(() => {});
+      });
+    });
+
+    box.querySelectorAll(".seg-text").forEach((el) => {
+      el.addEventListener("input", () => {
+        state.reviewTextOverrides[el.dataset.idx] = el.textContent || "";
+      });
+    });
+  }
+
+  function highlightPlayingSegment(currentMs) {
+    const cards = document.querySelectorAll("#segmentsContainer .seg-card");
+    cards.forEach((c) => {
+      const st = Number(c.dataset.start || 0);
+      const ed = Number(c.dataset.end || 0);
+      c.classList.toggle("playing", currentMs >= st && currentMs <= Math.max(ed, st + 500));
+    });
+  }
+
+  function switchView(view) {
+    state.activeView = view;
+    $("tabViewMonitor").classList.toggle("active", view === "monitor");
+    $("tabViewReview").classList.toggle("active", view === "review");
+    $("viewMonitor").classList.toggle("hidden", view !== "monitor");
+    $("viewReview").classList.toggle("hidden", view !== "review");
+  }
+
+  async function refreshAccounts(forceRefresh = false) {
+    try {
+      const res = await api(`/api/accounts?refresh=${forceRefresh ? "true" : "false"}`);
+      state.accounts = res.accounts || [];
+      state.runtimes = res.runtimes || [];
+      $("runtimeBadge").textContent = `活跃运行时: ${state.runtimes.length}`;
+      $("runtimeBadge").className = state.runtimes.length ? "pill pill-run" : "pill pill-muted";
+      renderAccounts();
+      updateRoutePreview();
+    } catch (e) {
+      toast(`刷新账号失败: ${e.message}`);
+    }
+  }
+
+  async function refreshHealthAndHotwords() {
+    try {
+      const [h, eng, hw] = await Promise.all([
+        api("/api/health"),
+        api("/api/a2t/engine"),
+        api("/api/a2t/hotwords"),
+      ]);
+      const ok = Boolean(h.ok && eng.engine && eng.engine.ok);
+      $("engineBadge").textContent = ok ? "FunASR 引擎就绪" : "引擎脚本缺失";
+      $("engineBadge").className = ok ? "pill pill-ok" : "pill pill-err";
+      $("hotwordsBadge").textContent = String(hw.count || 0);
+      $("txtHotwords").value = hw.raw || "";
+    } catch (_) {}
+  }
+
+  async function loadConfig() {
+    try {
+      const res = await api("/api/config");
+      const c = res.config || {};
+      state.config = c;
+      if (c.free_hardware_strategy) $("selFreeStrategy").value = c.free_hardware_strategy;
+      if (c.pro_gpu) $("selProGpu").value = c.pro_gpu;
+      if (c.pro_auto_stop !== undefined) $("chkProAutoStop").checked = Boolean(c.pro_auto_stop);
+      if (c.keep_free_warm !== undefined) $("chkKeepFreeWarm").checked = Boolean(c.keep_free_warm);
+      if (c.use_spk !== undefined) $("chkUseSpk").checked = Boolean(c.use_spk);
+      applyModeUI(c.preferred_mode || "free", false);
+    } catch (_) {}
+  }
+
+  async function pollJobs() {
+    try {
+      const res = await api("/api/a2t/jobs?limit=50");
+      state.jobs = res.jobs || [];
+      renderJobsHistory();
+      if (state.activeJobId) {
+        const found = state.jobs.find((j) => j.job_id === state.activeJobId);
+        if (found) {
+          const prevStatus = state.activeJob ? state.activeJob.status : "";
+          state.activeJob = found;
+          renderActiveJobMonitor();
+          if (prevStatus !== "completed" && found.status === "completed") {
+            await loadReviewData(found.job_id);
+            toast("✅ 转写完成！可点击「交互式成品审校台」查看与导出。");
+          }
+        }
+      } else if (state.jobs.length) {
+        await selectJob(state.jobs[0].job_id);
+      }
+    } catch (_) {}
+  }
+
+  async function submitJob(forceParallel = false) {
+    if (!state.pickedFiles.length) {
+      toast("请先选择至少一个音视频文件或 .zip 压缩包。");
+      return;
+    }
+    const selAccs = [...state.selectedAccounts].filter((name) => {
+      const acc = state.accounts.find((a) => a.account === name);
+      return acc && String(acc.tier || "free").toLowerCase() === state.mode;
+    });
+    if (!selAccs.length) {
+      toast(`请至少勾选一个 ${state.mode === "pro" ? "Pro" : "Free"} 账号。`);
+      return;
+    }
+
+    const payload = {
+      files: state.pickedFiles,
+      mode: state.mode,
+      free_strategy: $("selFreeStrategy").value,
+      pro_gpu: $("selProGpu").value,
+      selected_accounts: selAccs,
+      use_spk: $("chkUseSpk").checked,
+      pro_auto_stop: $("chkProAutoStop").checked,
+      keep_free_warm: $("chkKeepFreeWarm").checked,
+      parallel_accounts: $("chkParallelAccounts").checked,
+      force_parallel: forceParallel,
+    };
+
+    try {
+      const res = await api("/api/a2t/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      state.activeJobId = res.job.job_id;
+      state.activeJob = res.job;
+      switchView("monitor");
+      renderActiveJobMonitor();
+      await pollJobs();
+      toast("🚀 转写任务已启动！");
+    } catch (e) {
+      if (e.status === 409 && !forceParallel && !String(e.message).includes("占用账号")) {
+        state.pendingJobPayload = payload;
+        $("conflictMsgText").textContent = e.message;
+        $("modalConflict").classList.remove("hidden");
+        $("btnConflictCancel").focus();
+      } else {
+        toast(e.message, 4500);
+      }
+    }
+  }
+
+  function bindEvents() {
+    $("tabModeFree").addEventListener("click", () => applyModeUI("free", true));
+    $("tabModePro").addEventListener("click", () => applyModeUI("pro", true));
+    $("selFreeStrategy").addEventListener("change", () => {
+      saveConfigPatch({ free_hardware_strategy: $("selFreeStrategy").value });
+      updateRoutePreview();
+    });
+    $("selProGpu").addEventListener("change", () => {
+      saveConfigPatch({ pro_gpu: $("selProGpu").value });
+      updateRoutePreview();
+    });
+    $("chkProAutoStop").addEventListener("change", () => saveConfigPatch({ pro_auto_stop: $("chkProAutoStop").checked }));
+    $("chkKeepFreeWarm").addEventListener("change", () => saveConfigPatch({ keep_free_warm: $("chkKeepFreeWarm").checked }));
+    $("chkUseSpk").addEventListener("change", () => saveConfigPatch({ use_spk: $("chkUseSpk").checked }));
+
+    // File picking & drag-drop
+    $("btnPickFiles").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/a2t/pick-files", { method: "POST" });
+        if (res.ok && Array.isArray(res.files) && res.files.length) {
+          state.pickedFiles.push(...res.files);
+          renderPickedFiles();
+        }
+      } catch (e) {
+        $("fileInputHidden").click();
+      }
+    });
+
+    const dz = $("dropZone");
+    dz.addEventListener("click", () => $("btnPickFiles").click());
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      if (!e.dataTransfer || !e.dataTransfer.files.length) return;
+      const fd = new FormData();
+      for (const f of e.dataTransfer.files) fd.append("files", f);
+      toast("正在接收拖拽文件并探测时长...");
+      try {
+        const res = await api("/api/a2t/upload", { method: "POST", body: fd });
+        if (res.files) {
+          state.pickedFiles.push(...res.files);
+          renderPickedFiles();
+          toast(`已添加 ${res.files.length} 个文件`);
+        }
+      } catch (err) {
+        toast(err.message, 4000);
+      }
+    });
+
+    $("fileInputHidden").addEventListener("change", async (e) => {
+      const files = e.target.files;
+      if (!files || !files.length) return;
+      const fd = new FormData();
+      for (const f of files) fd.append("files", f);
+      try {
+        const res = await api("/api/a2t/upload", { method: "POST", body: fd });
+        if (res.files) {
+          state.pickedFiles.push(...res.files);
+          renderPickedFiles();
+        }
+      } catch (err) {
+        toast(err.message, 4000);
+      }
+      e.target.value = "";
+    });
+
+    $("btnStartJob").addEventListener("click", () => submitJob(false));
+    $("btnRefreshAccounts").addEventListener("click", () => refreshAccounts(true));
+    $("btnStopAllRuntimes").addEventListener("click", async () => {
+      try {
+        await api("/api/runtimes/stop-all", { method: "POST" });
+        toast("🛑 已请求释放全部云端运行时。");
+        await refreshAccounts(true);
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+
+    $("tabViewMonitor").addEventListener("click", () => switchView("monitor"));
+    $("tabViewReview").addEventListener("click", () => switchView("review"));
+
+    $("btnCancelJob").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
+        toast("已发送中止指令");
+        await pollJobs();
+      } catch (e) { toast(e.message); }
+    });
+
+    $("btnOpenOutputDir").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/open-output`, { method: "POST" });
+      } catch (e) { toast(e.message); }
+    });
+
+    // Log controls
+    $("chkLogPlain").addEventListener("change", () => {
+      state.logPlain = $("chkLogPlain").checked;
+      renderLogsIncremental(state.activeJob);
+    });
+    $("btnPauseScroll").addEventListener("click", () => {
+      state.logScrollPaused = !state.logScrollPaused;
+      $("btnPauseScroll").textContent = state.logScrollPaused ? "▶️ 恢复滚底" : "⏸️ 暂停滚底";
+    });
+    $("btnCopyLogs").addEventListener("click", async () => {
+      const logs = (state.activeJob && state.activeJob.logs) ? state.activeJob.logs.map(translateLog).join("\n") : "";
+      if (!logs) return toast("当前暂无日志可复制");
+      try {
+        await navigator.clipboard.writeText(logs);
+        toast("📋 已复制全部日志到剪贴板");
+      } catch (_) {
+        toast("复制失败，请手动选中复制");
+      }
+    });
+
+    // Review controls
+    $("selPlaybackRate").addEventListener("change", () => {
+      const el = $("reviewMediaEl");
+      if (el) el.playbackRate = Number($("selPlaybackRate").value || 1);
+    });
+    $("inpSearchTranscript").addEventListener("input", renderSegmentsList);
+
+    $("btnSaveReview").addEventListener("click", async () => {
+      const item = currentReviewItem();
+      if (!item || !state.activeJobId) return;
+      try {
+        await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/review`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            file_key: item.file_key,
+            speaker_map: state.reviewSpeakerMap,
+            text_overrides: state.reviewTextOverrides,
+          }),
+        });
+        item.speaker_map = Object.assign({}, state.reviewSpeakerMap);
+        item.text_overrides = Object.assign({}, state.reviewTextOverrides);
+        toast("💾 审校修改已保存并同步刷新本地 TXT/SRT！");
+      } catch (e) { toast(e.message); }
+    });
+
+    document.querySelectorAll(".btn-export").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = currentReviewItem();
+        if (!item || !state.activeJobId) return;
+        const url = `/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/export?file_key=${encodeURIComponent(item.file_key)}&fmt=${encodeURIComponent(btn.dataset.fmt)}`;
+        window.open(url, "_blank");
+      });
+    });
+
+    // Hotwords modal
+    $("btnOpenHotwords").addEventListener("click", () => $("modalHotwords").classList.remove("hidden"));
+    $("btnSaveHotwords").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/a2t/hotwords", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ raw: $("txtHotwords").value }),
+        });
+        $("hotwordsBadge").textContent = String(res.count || 0);
+        $("modalHotwords").classList.add("hidden");
+        toast(`✅ 热词本已保存（共 ${res.count} 条有效热词）`);
+      } catch (e) { toast(e.message); }
+    });
+
+    // Bind Google Account modal
+    $("btnBindAccount").addEventListener("click", () => {
+      $("oauthStatusMsg").textContent = "";
+      $("inpOAuthCode").value = "";
+      $("modalBindAccount").classList.remove("hidden");
+    });
+    $("btnStartOAuth").addEventListener("click", async () => {
+      $("oauthStatusMsg").textContent = "正在生成 OAuth 授权链接...";
+      try {
+        const res = await api("/api/accounts/login/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account_hint: $("inpAccountHint").value.trim(), open_browser: true }),
+        });
+        state.loginFlowId = res.flow_id || "";
+        if (res.auth_url) {
+          $("oauthUrlAnchor").href = res.auth_url;
+          $("oauthUrlAnchor").textContent = res.auth_url;
+          $("oauthLinkBox").classList.remove("hidden");
+        }
+        $("oauthStatusMsg").textContent = "请在浏览器中完成授权，然后粘贴 Authorization Code 点击「完成绑定」。";
+      } catch (e) {
+        $("oauthStatusMsg").textContent = `启动授权失败: ${e.message}`;
+      }
+    });
+    $("btnFinishOAuth").addEventListener("click", async () => {
+      const code = $("inpOAuthCode").value.trim();
+      if (!state.loginFlowId || !code) return toast("请先点击打开浏览器授权并粘贴授权码");
+      $("oauthStatusMsg").textContent = "正在校验授权码并保存账号...";
+      try {
+        await api("/api/accounts/login/finish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ flow_id: state.loginFlowId, code }),
+        });
+        $("modalBindAccount").classList.add("hidden");
+        toast("✅ Google 账号绑定成功！");
+        await refreshAccounts(true);
+      } catch (e) {
+        $("oauthStatusMsg").textContent = `绑定失败: ${e.message}`;
+      }
+    });
+
+    // Conflict guard modal
+    $("btnConflictCancel").addEventListener("click", () => {
+      state.pendingJobPayload = null;
+      $("modalConflict").classList.add("hidden");
+    });
+    $("btnConflictProceed").addEventListener("click", () => {
+      $("modalConflict").classList.add("hidden");
+      submitJob(true);
+    });
+
+    document.querySelectorAll(".modal-close").forEach((btn) => {
+      btn.addEventListener("click", () => $(btn.dataset.close).classList.add("hidden"));
+    });
+  }
+
+  async function init() {
+    bindEvents();
+    await loadConfig();
+    await Promise.all([refreshHealthAndHotwords(), refreshAccounts(false), pollJobs()]);
+    setInterval(pollJobs, 3000);
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

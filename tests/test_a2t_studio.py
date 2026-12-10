@@ -1,0 +1,328 @@
+"""Unit and API integration tests for Colab A2T Studio."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi.testclient import TestClient
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from main import create_app  # noqa: E402
+from modules.a2t.engine_bridge import plan_hardware_route, render_export_content  # noqa: E402
+from modules.a2t.job_manager import _balance_files_across_workers  # noqa: E402
+
+
+class FakeColabAdapter:
+    """Deterministic fake ColabBridgeAdapter for offline end-to-end testing."""
+
+    def __init__(self, accounts: List[Dict[str, Any]], fail_t4_with_503: bool = False) -> None:
+        self.accounts = accounts
+        self.fail_t4_with_503 = fail_t4_with_503
+        self.created_runtimes: List[Dict[str, Any]] = []
+        self.stopped_runtimes: List[Dict[str, Any]] = []
+        self.uploaded_files: List[Dict[str, Any]] = []
+        self._poll_count = 0
+
+    def health_check(self) -> Dict[str, Any]:
+        return {"ok": True, "mode": "fake"}
+
+    def get_mcp_status_summary(self) -> Dict[str, Any]:
+        return {"backend": "bridge", "official_mcp_enabled": False}
+
+    def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
+        return {"ok": True, "accounts": list(self.accounts)}
+
+    def list_runtimes(self) -> Dict[str, Any]:
+        return {"ok": True, "runtimes": []}
+
+    def create_runtime(
+        self,
+        *,
+        account: str,
+        session_name: str,
+        gpu: Optional[str] = None,
+        high_mem: bool = False,
+        fallback_gpus: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        if self.fail_t4_with_503 and gpu == "T4":
+            raise RuntimeError("HTTP 503 Service Unavailable: T4 capacity full")
+        rec = {"account": account, "session_name": session_name, "gpu": gpu, "high_mem": high_mem}
+        self.created_runtimes.append(rec)
+        return {"ok": True, "account": account, "session_name": session_name, "gpu": gpu, "reused": False}
+
+    def stop_runtime(self, *, account: str, session_name: Optional[str] = None, stop_all_for_account: bool = False) -> Dict[str, Any]:
+        self.stopped_runtimes.append({"account": account, "session_name": session_name})
+        return {"ok": True}
+
+    def upload_file(self, *, account: str, session_name: str, local_path: str, remote_path: str) -> Dict[str, Any]:
+        self.uploaded_files.append({"account": account, "local_path": local_path, "remote_path": remote_path})
+        return {"ok": True}
+
+    def exec_code(self, *, account: str, session_name: str, code: str, timeout_sec: float = 120.0, auto_create: bool = True) -> Dict[str, Any]:
+        if "transcribe_start" in code:
+            return {"ok": True, "stdout": json.dumps({"ok": True, "pid": 999})}
+        if "transcribe_status" in code:
+            self._poll_count += 1
+            if self._poll_count == 1:
+                return {
+                    "ok": True,
+                    "stdout": json.dumps({
+                        "status": "running",
+                        "stage": "transcribing",
+                        "completed_files": 0,
+                        "total_files": 1,
+                        "current_file": "demo.wav",
+                        "eta_sec": 12.0,
+                    }),
+                }
+            return {
+                "ok": True,
+                "stdout": json.dumps({
+                    "status": "done",
+                    "stage": "done",
+                    "completed_files": 1,
+                    "total_files": 1,
+                    "eta_sec": 0.0,
+                }),
+            }
+        if "rglob('transcript.json')" in code:
+            return {
+                "ok": True,
+                "stdout": json.dumps([
+                    {"rel": "demo/transcript.json", "abs": "/content/out/demo/transcript.json", "stem": "demo"}
+                ]),
+            }
+        return {"ok": True, "stdout": ""}
+
+    def download_file(self, *, account: str, session_name: str, remote_path: str, local_path: str) -> Dict[str, Any]:
+        sample = {
+            "duration_sec": 18.5,
+            "text": "大家好，欢迎参加今天的项目复盘会议。我们重点讨论下季度目标。",
+            "segments": [
+                {"start_ms": 0, "end_ms": 6200, "speaker": "Speaker 0", "text": "大家好，欢迎参加今天的项目复盘会议。"},
+                {"start_ms": 6500, "end_ms": 14000, "speaker": "Speaker 1", "text": "我们重点讨论下季度目标。"},
+            ],
+        }
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(local_path).write_text(json.dumps(sample, ensure_ascii=False), encoding="utf-8")
+        return {"ok": True}
+
+
+class TestRoutingAndExport(unittest.TestCase):
+    def test_free_pro_hard_isolation_and_duration_routing(self) -> None:
+        accounts = [
+            {"account": "pro_acc", "tier": "pro", "ccu_balance": 100.0},
+            {"account": "free_a", "tier": "free", "ccu_balance": 0.0},
+            {"account": "free_b", "tier": "free", "ccu_balance": 0.0},
+        ]
+        # Free auto <= 15 min -> CPU first, never Pro
+        r_short = plan_hardware_route(
+            mode="free",
+            free_strategy="auto",
+            total_duration_sec=600.0,
+            free_cpu_max_minutes=15.0,
+            available_accounts=accounts,
+        )
+        self.assertIsNone(r_short["primary_gpu"])
+        self.assertEqual(r_short["eligible_accounts"], ["free_a", "free_b"])
+        self.assertNotIn("pro_acc", r_short["eligible_accounts"])
+
+        # Free auto > 15 min -> T4 with CPU fallback
+        r_long = plan_hardware_route(
+            mode="free",
+            free_strategy="auto",
+            total_duration_sec=1800.0,
+            free_cpu_max_minutes=15.0,
+            available_accounts=accounts,
+        )
+        self.assertEqual(r_long["primary_gpu"], "T4")
+        self.assertEqual(r_long["fallback_chain"], ["T4", None])
+
+        # Explicit single Free account pinned to CPU
+        r_pin = plan_hardware_route(
+            mode="free",
+            free_strategy="cpu",
+            total_duration_sec=3600.0,
+            available_accounts=accounts,
+            selected_accounts=["free_b"],
+        )
+        self.assertIsNone(r_pin["primary_gpu"])
+        self.assertEqual(r_pin["eligible_accounts"], ["free_b"])
+
+        # Pro mode strictly isolates Pro accounts
+        r_pro = plan_hardware_route(
+            mode="pro",
+            pro_gpu="L4",
+            total_duration_sec=3600.0,
+            available_accounts=accounts,
+        )
+        self.assertEqual(r_pro["primary_gpu"], "L4")
+        self.assertEqual(r_pro["fallback_chain"], ["L4", "T4"])
+        self.assertEqual(r_pro["eligible_accounts"], ["pro_acc"])
+
+    def test_lpt_worker_balancing(self) -> None:
+        files = [
+            {"name": "a.wav", "duration_sec": 600},
+            {"name": "b.wav", "duration_sec": 500},
+            {"name": "c.wav", "duration_sec": 400},
+            {"name": "d.wav", "duration_sec": 300},
+        ]
+        buckets = _balance_files_across_workers(files, 2)
+        self.assertEqual(len(buckets), 2)
+        sums = sorted(sum(x["duration_sec"] for x in b) for b in buckets)
+        self.assertEqual(sums, [900, 900])
+
+    def test_export_formats_with_speaker_rename_and_text_override(self) -> None:
+        segs = [
+            {"start_ms": 0, "end_ms": 3000, "speaker": "Speaker 0", "text": "原句一"},
+            {"start_ms": 3500, "end_ms": 7200, "speaker": "Speaker 1", "text": "原句二"},
+        ]
+        smap = {"Speaker 0": "张三", "Speaker 1": "李四"}
+        tover = {"1": "修订后的第二句"}
+
+        txt, _, ext = render_export_content(fmt="txt", title="demo.wav", segments=segs, speaker_map=smap, text_overrides=tover)
+        self.assertEqual(ext, ".txt")
+        self.assertIn("[00:00] 张三: 原句一", txt)
+        self.assertIn("[00:03] 李四: 修订后的第二句", txt)
+
+        srt, _, ext = render_export_content(fmt="srt", title="demo.wav", segments=segs, speaker_map=smap, text_overrides=tover)
+        self.assertEqual(ext, ".srt")
+        self.assertIn("00:00:00,000 --> 00:00:03,000", srt)
+        self.assertIn("李四: 修订后的第二句", srt)
+
+        vtt, _, ext = render_export_content(fmt="vtt", title="demo.wav", segments=segs, speaker_map=smap, text_overrides=tover)
+        self.assertEqual(ext, ".vtt")
+        self.assertTrue(vtt.startswith("WEBVTT"))
+        self.assertIn("<v 张三>原句一", vtt)
+
+        md, _, ext = render_export_content(fmt="md", title="demo.wav", segments=segs, speaker_map=smap, text_overrides=tover)
+        self.assertEqual(ext, ".md")
+        self.assertIn("**张三**", md)
+
+        js, _, ext = render_export_content(fmt="json", title="demo.wav", segments=segs, speaker_map=smap, text_overrides=tover)
+        self.assertEqual(ext, ".json")
+        parsed = json.loads(js)
+        self.assertEqual(parsed["segments"][1]["speaker"], "李四")
+        self.assertEqual(parsed["segments"][1]["text"], "修订后的第二句")
+
+
+class TestEndToEndAPI(unittest.TestCase):
+    def test_full_job_lifecycle_fallback_review_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock funasr script\n", encoding="utf-8")
+            demo_audio = tdir / "demo.wav"
+            demo_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            adapter = FakeColabAdapter(
+                accounts=[
+                    {"account": "free_1", "tier": "free", "ccu_balance": 0.0},
+                    {"account": "pro_1", "tier": "pro", "ccu_balance": 50.0},
+                ],
+                fail_t4_with_503=True,
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+
+            # 1. Health & hotwords
+            h = client.get("/api/health")
+            self.assertEqual(h.status_code, 200)
+            self.assertTrue(h.json()["ok"])
+
+            hw_save = client.post("/api/a2t/hotwords", json={"raw": "# comment\nFunASR\n项目复盘\n"})
+            self.assertEqual(hw_save.status_code, 200)
+            self.assertEqual(hw_save.json()["count"], 2)
+
+            # 2. Submit Free T4 job -> 503 auto-fallback to Free CPU
+            resp = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 1200.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                    "use_spk": True,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            job_id = resp.json()["job"]["job_id"]
+
+            # Wait for async worker to finish
+            deadline = time.time() + 10.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{job_id}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "completed")
+            # Confirm T4 failed 503 and fell back to CPU on free_1
+            self.assertEqual(len(adapter.created_runtimes), 1)
+            self.assertIsNone(adapter.created_runtimes[0]["gpu"])
+
+            # 3. Review & speaker rename + export
+            res_data = client.get(f"/api/a2t/jobs/{job_id}/result").json()
+            self.assertEqual(len(res_data["items"]), 1)
+            fkey = res_data["items"][0]["file_key"]
+
+            rev = client.post(
+                f"/api/a2t/jobs/{job_id}/review",
+                json={"file_key": fkey, "speaker_map": {"Speaker 0": "主持人"}, "text_overrides": {"0": "大家好！"}},
+            )
+            self.assertEqual(rev.status_code, 200)
+
+            exp = client.get(f"/api/a2t/jobs/{job_id}/export", params={"file_key": fkey, "fmt": "srt"})
+            self.assertEqual(exp.status_code, 200)
+            self.assertIn("主持人: 大家好！", exp.text)
+
+            # 4. Media endpoint streams original audio file
+            media = client.get(f"/api/a2t/jobs/{job_id}/media/{fkey}")
+            self.assertEqual(media.status_code, 200)
+            self.assertTrue(media.content.startswith(b"RIFF"))
+
+            # 5. Pro mode job auto-stops runtime on completion
+            pro_resp = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 30.0, "size_mb": 0.01}],
+                    "mode": "pro",
+                    "pro_gpu": "L4",
+                    "selected_accounts": ["pro_1"],
+                    "pro_auto_stop": True,
+                },
+            )
+            self.assertEqual(pro_resp.status_code, 200)
+            pro_jid = pro_resp.json()["job"]["job_id"]
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{pro_jid}").json()["job"]
+                if jr["status"] in {"completed", "failed"}:
+                    self.assertEqual(jr["status"], "completed")
+                    break
+                time.sleep(0.05)
+            self.assertTrue(any(s["account"] == "pro_1" for s in adapter.stopped_runtimes))
+
+
+if __name__ == "__main__":
+    unittest.main()
