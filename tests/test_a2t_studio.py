@@ -24,9 +24,16 @@ from modules.a2t.job_manager import _balance_files_across_workers  # noqa: E402
 class FakeColabAdapter:
     """Deterministic fake ColabBridgeAdapter for offline end-to-end testing."""
 
-    def __init__(self, accounts: List[Dict[str, Any]], fail_t4_with_503: bool = False) -> None:
+    def __init__(
+        self,
+        accounts: List[Dict[str, Any]],
+        fail_t4_with_503: bool = False,
+        fail_t4_times: Optional[int] = None,
+    ) -> None:
         self.accounts = accounts
         self.fail_t4_with_503 = fail_t4_with_503
+        self.fail_t4_times = fail_t4_times
+        self.t4_attempts = 0
         self.created_runtimes: List[Dict[str, Any]] = []
         self.stopped_runtimes: List[Dict[str, Any]] = []
         self.uploaded_files: List[Dict[str, Any]] = []
@@ -53,8 +60,12 @@ class FakeColabAdapter:
         high_mem: bool = False,
         fallback_gpus: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        if self.fail_t4_with_503 and gpu == "T4":
-            raise RuntimeError("HTTP 503 Service Unavailable: T4 capacity full")
+        if gpu == "T4":
+            self.t4_attempts += 1
+            if self.fail_t4_times is not None and self.t4_attempts <= self.fail_t4_times:
+                raise RuntimeError("HTTP 503 Service Unavailable: T4 capacity full")
+            if self.fail_t4_times is None and self.fail_t4_with_503:
+                raise RuntimeError("HTTP 503 Service Unavailable: T4 capacity full")
         rec = {"account": account, "session_name": session_name, "gpu": gpu, "high_mem": high_mem}
         self.created_runtimes.append(rec)
         return {"ok": True, "account": account, "session_name": session_name, "gpu": gpu, "reused": False}
@@ -251,7 +262,7 @@ class TestEndToEndAPI(unittest.TestCase):
             self.assertEqual(hw_save.status_code, 200)
             self.assertEqual(hw_save.json()["count"], 2)
 
-            # 2. Submit Free T4 job -> 503 auto-fallback to Free CPU
+            # 2. Submit Free T4 job (wait_gpu_enabled=False) -> 503 immediate fallback to Free CPU
             resp = client.post(
                 "/api/a2t/jobs",
                 json={
@@ -260,6 +271,7 @@ class TestEndToEndAPI(unittest.TestCase):
                     "free_strategy": "t4",
                     "selected_accounts": ["free_1"],
                     "use_spk": True,
+                    "wait_gpu_enabled": False,
                 },
             )
             self.assertEqual(resp.status_code, 200)
@@ -322,6 +334,191 @@ class TestEndToEndAPI(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertTrue(any(s["account"] == "pro_1" for s in adapter.stopped_runtimes))
+
+    def test_waiting_gpu_sniping_succeeds_on_later_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            demo_audio = tdir / "demo.wav"
+            demo_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            adapter = FakeColabAdapter(
+                accounts=[{"account": "free_1", "tier": "free", "ccu_balance": 0.0}],
+                fail_t4_times=2,
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+            resp = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 1200.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                    "wait_gpu_enabled": True,
+                    "wait_gpu_interval_sec": 0.08,
+                    "wait_gpu_max_minutes": 1.0,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            jid = resp.json()["job"]["job_id"]
+            deadline = time.time() + 10.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "completed")
+            self.assertEqual(adapter.t4_attempts, 3)
+            self.assertEqual(adapter.created_runtimes[0]["gpu"], "T4")
+
+    def test_waiting_gpu_instant_fallback_to_cpu_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            demo_audio = tdir / "demo.wav"
+            demo_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            adapter = FakeColabAdapter(
+                accounts=[{"account": "free_1", "tier": "free", "ccu_balance": 0.0}],
+                fail_t4_with_503=True,
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+            resp = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 1200.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                    "wait_gpu_enabled": True,
+                    "wait_gpu_interval_sec": 30.0,
+                    "wait_gpu_max_minutes": 10.0,
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            jid = resp.json()["job"]["job_id"]
+
+            # Wait until job enters waiting_gpu
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] == "waiting_gpu":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(client.get(f"/api/a2t/jobs/{jid}").json()["job"]["status"], "waiting_gpu")
+
+            # Click instant fallback to Free CPU
+            fb = client.post(f"/api/a2t/jobs/{jid}/fallback-cpu")
+            self.assertEqual(fb.status_code, 200)
+
+            deadline = time.time() + 10.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "completed")
+            self.assertIsNone(adapter.created_runtimes[0]["gpu"])
+            self.assertEqual(adapter.created_runtimes[0]["session_name"], "asr-cpu-task")
+
+    def test_waiting_gpu_cancel_does_not_affect_parallel_cpu_job(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            demo_audio = tdir / "demo.wav"
+            demo_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            adapter = FakeColabAdapter(
+                accounts=[
+                    {"account": "free_1", "tier": "free", "ccu_balance": 0.0},
+                    {"account": "free_2", "tier": "free", "ccu_balance": 0.0},
+                ],
+                fail_t4_with_503=True,
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+
+            # Job A waits for T4 on free_1
+            r_a = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 1200.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                    "wait_gpu_enabled": True,
+                    "wait_gpu_interval_sec": 30.0,
+                    "wait_gpu_max_minutes": 10.0,
+                },
+            )
+            self.assertEqual(r_a.status_code, 200)
+            jid_a = r_a.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if client.get(f"/api/a2t/jobs/{jid_a}").json()["job"]["status"] == "waiting_gpu":
+                    break
+                time.sleep(0.05)
+
+            # Job B runs CPU in parallel on free_2 (non-overlapping account)
+            r_b = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 120.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "cpu",
+                    "selected_accounts": ["free_2"],
+                    "force_parallel": True,
+                },
+            )
+            self.assertEqual(r_b.status_code, 200)
+            jid_b = r_b.json()["job"]["job_id"]
+
+            # Cancel A while B runs
+            self.assertEqual(client.post(f"/api/a2t/jobs/{jid_a}/cancel").status_code, 200)
+
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                jb = client.get(f"/api/a2t/jobs/{jid_b}").json()["job"]
+                if jb["status"] in {"completed", "failed", "cancelled"}:
+                    self.assertEqual(jb["status"], "completed")
+                    break
+                time.sleep(0.05)
+            self.assertEqual(client.get(f"/api/a2t/jobs/{jid_a}").json()["job"]["status"], "cancelled")
 
 
 if __name__ == "__main__":

@@ -25,6 +25,11 @@
     </div>
   </header>
 
+  <div id="cliUpgradeBanner" class="cli-banner hidden">
+    <span>⚠️ 检测到当前 <code id="cliVerText">google-colab-cli</code> 低于 <code>0.8.1</code>，12 月 2 日起 Colab 会拒绝旧版 CLI 的 SSH/端口连接。建议运行 <code>.\install.ps1</code> 升级至 <code>>=0.8.1</code>。</span>
+    <button id="btnDismissCliBanner" class="btn btn-ghost btn-xs">忽略</button>
+  </div>
+
   <main class="workspace">
     <!-- Left Column: Task Config & History -->
     <aside class="sidebar">
@@ -70,7 +75,7 @@
           <select id="selProGpu" class="select">
             <option value="T4">NVIDIA T4（性价比高，RTF ~0.07）</option>
             <option value="L4">NVIDIA L4（高速，RTF ~0.05，不可用自动回退 T4）</option>
-            <option value="A100">NVIDIA A100（超大批次极速）</option>
+            <option value="A100">NVIDIA A100（40GB/80GB 消耗速率不同，以实际分配为准）</option>
           </select>
           <label class="check-row">
             <input id="chkProAutoStop" type="checkbox" checked />
@@ -96,6 +101,14 @@
             <input id="chkParallelAccounts" type="checkbox" checked />
             <span>多文件时按勾选账号均衡并发转写</span>
           </label>
+          <div class="wait-gpu-row">
+            <label class="check-inline">
+              <input id="chkWaitGpuEnabled" type="checkbox" checked />
+              <span>没卡时低频排队等 GPU（每分钟问一次，不烧算力），上限</span>
+            </label>
+            <input id="inpWaitGpuMaxMin" class="input input-num" type="number" min="1" max="120" value="30" />
+            <span class="hint">分钟</span>
+          </div>
         </div>
 
         <button id="btnStartJob" class="btn btn-accent btn-lg btn-block">🚀 开始云端转写</button>
@@ -118,6 +131,7 @@
         <button id="tabViewMonitor" class="panel-tab active" data-view="monitor">📊 实时进度与日志</button>
         <button id="tabViewReview" class="panel-tab" data-view="review">✍️ 交互式成品审校台</button>
         <div class="panel-tab-spacer"></div>
+        <button id="btnFallbackCpu" class="btn btn-warn btn-sm hidden">⚡ 不等了，立即切 CPU</button>
         <button id="btnOpenOutputDir" class="btn btn-ghost btn-sm hidden">📁 打开输出目录</button>
         <button id="btnCancelJob" class="btn btn-danger btn-sm hidden">⏹️ 中止任务</button>
       </div>

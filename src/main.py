@@ -63,6 +63,9 @@ SHELL_CFG = AppShellConfig(
         "pro_auto_stop",
         "keep_free_warm",
         "use_spk",
+        "wait_gpu_enabled",
+        "wait_gpu_max_minutes",
+        "wait_gpu_fallback_cpu",
     ),
 )
 
@@ -79,6 +82,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pro_post_idle_stop_sec": 180,
     "keep_free_warm": True,
     "use_spk": True,
+    "wait_gpu_enabled": True,
+    "wait_gpu_interval_sec": 60.0,
+    "wait_gpu_max_minutes": 30.0,
+    "wait_gpu_fallback_cpu": True,
     "poll_interval_sec": 3.5,
     "heartbeat_interval_sec": 150,
     "max_upload_mb": 2048,

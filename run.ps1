@@ -34,7 +34,7 @@ try {
         $SiblingBridge = Join-Path (Split-Path -Parent $ScriptDir) "colab-bridge\src"
         if ((Test-Path $VendorBridge) -and (-not (Test-Path $SiblingBridge))) {
             Write-Host "[*] 独立便携模式：正在安装内置 Google Colab CLI..." -ForegroundColor Yellow
-            & $VenvPython -m pip install "google-colab-cli>=0.8.0" "filelock>=3.12" "html2text>=2024.2" "nbformat>=5.9"
+            & $VenvPython -m pip install "google-colab-cli>=0.8.1" "filelock>=3.12" "html2text>=2024.2" "nbformat>=5.9"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
     }

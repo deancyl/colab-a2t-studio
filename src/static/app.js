@@ -203,6 +203,7 @@
 
   function statusBadgeClass(st) {
     if (st === "completed") return "pill pill-ok";
+    if (st === "waiting_gpu") return "pill pill-wait";
     if (st === "failed" || st === "cancelled") return "pill pill-err";
     if (["queued", "preparing", "provisioning", "uploading", "transcribing", "downloading"].includes(st)) {
       return "pill pill-run";
@@ -215,6 +216,7 @@
       queued: "排队中",
       preparing: "准备中",
       provisioning: "分配算力",
+      waiting_gpu: "排队等卡",
       uploading: "上传中",
       transcribing: "转写中",
       downloading: "拉取文稿",
@@ -246,8 +248,9 @@
             </div>
             <div class="job-row-sub">
               <span>${escapeHtml(j.mode === "pro" ? "Pro" : "Free")} · ${escapeHtml(j.primary_gpu || "CPU")}</span>
-              <span>${Math.round(Number(j.progress_pct || 0))}%</span>
+              <span>${j.status === "waiting_gpu" ? `第${j.wait_attempt || 1}次问卡` : `${Math.round(Number(j.progress_pct || 0))}%`}</span>
             </div>
+            ${j.status === "failed" && j.error ? `<div class="job-row-err" title="${escapeHtml(j.error)}">原因: ${escapeHtml(j.error)}</div>` : ""}
           </div>`;
       })
       .join("");
@@ -313,6 +316,7 @@
       $("jobProgressBar").style.width = "0%";
       $("jobStageText").textContent = "等待启动";
       $("jobEtaText").textContent = "--";
+      $("btnFallbackCpu").classList.add("hidden");
       $("btnCancelJob").classList.add("hidden");
       $("btnOpenOutputDir").classList.add("hidden");
       renderLogsIncremental(null);
@@ -333,6 +337,7 @@
       : `${Math.round(Number(job.progress_pct || 0))}%`;
 
     const isRunning = !["completed", "failed", "cancelled"].includes(job.status);
+    $("btnFallbackCpu").classList.toggle("hidden", !(job.status === "waiting_gpu" && job.mode === "free"));
     $("btnCancelJob").classList.toggle("hidden", !isRunning);
     $("btnOpenOutputDir").classList.toggle("hidden", job.status !== "completed");
     renderLogsIncremental(job);
@@ -538,6 +543,12 @@
       const ok = Boolean(h.ok && eng.engine && eng.engine.ok);
       $("engineBadge").textContent = ok ? "FunASR 引擎就绪" : "引擎脚本缺失";
       $("engineBadge").className = ok ? "pill pill-ok" : "pill pill-err";
+      if (eng.engine && eng.engine.colab_cli_outdated) {
+        $("cliVerText").textContent = `google-colab-cli ${eng.engine.colab_cli_version || ""}`;
+        $("cliUpgradeBanner").classList.remove("hidden");
+      } else {
+        $("cliUpgradeBanner").classList.add("hidden");
+      }
       $("hotwordsBadge").textContent = String(hw.count || 0);
       $("txtHotwords").value = hw.raw || "";
     } catch (_) {}
@@ -553,6 +564,8 @@
       if (c.pro_auto_stop !== undefined) $("chkProAutoStop").checked = Boolean(c.pro_auto_stop);
       if (c.keep_free_warm !== undefined) $("chkKeepFreeWarm").checked = Boolean(c.keep_free_warm);
       if (c.use_spk !== undefined) $("chkUseSpk").checked = Boolean(c.use_spk);
+      if (c.wait_gpu_enabled !== undefined) $("chkWaitGpuEnabled").checked = Boolean(c.wait_gpu_enabled);
+      if (c.wait_gpu_max_minutes !== undefined) $("inpWaitGpuMaxMin").value = String(c.wait_gpu_max_minutes);
       applyModeUI(c.preferred_mode || "free", false);
     } catch (_) {}
   }
@@ -603,6 +616,8 @@
       pro_auto_stop: $("chkProAutoStop").checked,
       keep_free_warm: $("chkKeepFreeWarm").checked,
       parallel_accounts: $("chkParallelAccounts").checked,
+      wait_gpu_enabled: $("chkWaitGpuEnabled").checked,
+      wait_gpu_max_minutes: Math.max(1, Number($("inpWaitGpuMaxMin").value || 30)),
       force_parallel: forceParallel,
     };
 
@@ -644,6 +659,21 @@
     $("chkProAutoStop").addEventListener("change", () => saveConfigPatch({ pro_auto_stop: $("chkProAutoStop").checked }));
     $("chkKeepFreeWarm").addEventListener("change", () => saveConfigPatch({ keep_free_warm: $("chkKeepFreeWarm").checked }));
     $("chkUseSpk").addEventListener("change", () => saveConfigPatch({ use_spk: $("chkUseSpk").checked }));
+    $("chkWaitGpuEnabled").addEventListener("change", () => saveConfigPatch({ wait_gpu_enabled: $("chkWaitGpuEnabled").checked }));
+    $("inpWaitGpuMaxMin").addEventListener("change", () => {
+      const v = Math.max(1, Math.min(120, Number($("inpWaitGpuMaxMin").value || 30)));
+      $("inpWaitGpuMaxMin").value = String(v);
+      saveConfigPatch({ wait_gpu_max_minutes: v });
+    });
+    $("btnDismissCliBanner").addEventListener("click", () => $("cliUpgradeBanner").classList.add("hidden"));
+    $("btnFallbackCpu").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/fallback-cpu`, { method: "POST" });
+        toast("⚡ 已发送切换指令，正在立即改用免费 CPU！");
+        await pollJobs();
+      } catch (e) { toast(e.message); }
+    });
 
     // File picking & drag-drop
     $("btnPickFiles").addEventListener("click", async () => {

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import urllib.parse
 import uuid
@@ -34,6 +36,42 @@ except (ImportError, ValueError):
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 ALLOWED_UPLOAD_EXTS = SUPPORTED_MEDIA_EXTS | SUPPORTED_ARCHIVE_EXTS
+
+
+MIN_COLAB_CLI_VERSION = (0, 8, 1)
+
+
+def _parse_ver_tuple(ver: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:3]]
+    return tuple(nums) if nums else (0, 0, 0)
+
+
+def _detect_colab_cli_info(adapter: Any) -> Dict[str, Any]:
+    """Read installed google-colab-cli version from local venv or sibling colab-bridge .venv without spawning."""
+    ver = ""
+    try:
+        ver = importlib.metadata.version("google-colab-cli")
+    except Exception:
+        pass
+    if not ver and hasattr(adapter, "resolve_bridge_dir"):
+        try:
+            bdir = adapter.resolve_bridge_dir()
+            if bdir:
+                sp = Path(bdir) / ".venv" / "Lib" / "site-packages"
+                if sp.is_dir():
+                    for d in sorted(sp.glob("google_colab_cli-*.dist-info"), reverse=True):
+                        m = re.search(r"google_colab_cli-([0-9][0-9A-Za-z._-]*)\.dist-info$", d.name)
+                        if m:
+                            ver = m.group(1)
+                            break
+        except Exception:
+            pass
+    outdated = bool(ver and _parse_ver_tuple(ver) < MIN_COLAB_CLI_VERSION)
+    return {
+        "colab_cli_version": ver or "unknown",
+        "colab_cli_min_version": "0.8.1",
+        "colab_cli_outdated": outdated,
+    }
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -67,7 +105,9 @@ def create_a2t_router(
 
     @router.get("/engine")
     def api_engine_status():
-        return {"ok": True, "engine": engine.health_check()}
+        info = dict(engine.health_check())
+        info.update(_detect_colab_cli_info(adapter))
+        return {"ok": True, "engine": info}
 
     @router.post("/pick-files")
     def api_pick_files():
@@ -235,6 +275,10 @@ def create_a2t_router(
                 pro_auto_stop=bool(payload.get("pro_auto_stop", cfg.get("pro_auto_stop", True))),
                 keep_free_warm=bool(payload.get("keep_free_warm", cfg.get("keep_free_warm", True))),
                 parallel_accounts=bool(payload.get("parallel_accounts", True)),
+                wait_gpu_enabled=bool(payload.get("wait_gpu_enabled", cfg.get("wait_gpu_enabled", True))),
+                wait_gpu_interval_sec=float(payload.get("wait_gpu_interval_sec", cfg.get("wait_gpu_interval_sec", 60.0))),
+                wait_gpu_max_minutes=float(payload.get("wait_gpu_max_minutes", cfg.get("wait_gpu_max_minutes", 30.0))),
+                wait_gpu_fallback_cpu=bool(payload.get("wait_gpu_fallback_cpu", cfg.get("wait_gpu_fallback_cpu", True))),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -245,6 +289,13 @@ def create_a2t_router(
         ok = job_mgr.cancel_job(job_id)
         if not ok:
             raise HTTPException(status_code=404, detail="任务不存在或已结束")
+        return {"ok": True}
+
+    @router.post("/jobs/{job_id}/fallback-cpu")
+    def api_fallback_cpu(job_id: str):
+        ok = job_mgr.fallback_job_to_cpu(job_id)
+        if not ok:
+            raise HTTPException(status_code=409, detail="仅免费模式且正在排队等 GPU 的任务可立即切换 CPU")
         return {"ok": True}
 
     @router.delete("/jobs/{job_id}")

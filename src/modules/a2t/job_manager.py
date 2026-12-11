@@ -25,7 +25,7 @@ except (ImportError, ValueError):
     from modules.a2t.engine_bridge import A2TEngineBridge, plan_hardware_route, render_export_content  # type: ignore
 
 
-ACTIVE_JOB_STATUSES = frozenset({"queued", "preparing", "provisioning", "uploading", "transcribing", "downloading"})
+ACTIVE_JOB_STATUSES = frozenset({"queued", "preparing", "provisioning", "waiting_gpu", "uploading", "transcribing", "downloading"})
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
@@ -108,6 +108,7 @@ class A2TJobManager:
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
+        self._fallback_cpu_events: Dict[str, threading.Event] = {}
         self._threads: Dict[str, threading.Thread] = {}
         self._idle_stop_timers: Dict[Tuple[str, str], threading.Timer] = {}
         self._load_existing_jobs()
@@ -220,6 +221,10 @@ class A2TJobManager:
         pro_auto_stop: bool = True,
         keep_free_warm: bool = True,
         parallel_accounts: bool = True,
+        wait_gpu_enabled: bool = True,
+        wait_gpu_interval_sec: float = 60.0,
+        wait_gpu_max_minutes: float = 30.0,
+        wait_gpu_fallback_cpu: bool = True,
     ) -> Dict[str, Any]:
         clean_files: List[Dict[str, Any]] = []
         for idx, f in enumerate(files or []):
@@ -278,6 +283,13 @@ class A2TJobManager:
             "pro_auto_stop": bool(pro_auto_stop),
             "keep_free_warm": bool(keep_free_warm),
             "parallel_accounts": bool(parallel_accounts),
+            "wait_gpu_enabled": bool(wait_gpu_enabled),
+            "wait_gpu_interval_sec": max(0.05, float(wait_gpu_interval_sec or 60.0)),
+            "wait_gpu_max_minutes": max(0.01, float(wait_gpu_max_minutes or 30.0)),
+            "wait_gpu_fallback_cpu": bool(wait_gpu_fallback_cpu),
+            "wait_attempt": 0,
+            "wait_elapsed_sec": 0.0,
+            "wait_max_sec": round(max(0.01, float(wait_gpu_max_minutes or 30.0)) * 60.0, 1),
             "chunk_mode": "direct",  # Reserved for v2 local FFmpeg long-audio chunking
             "files": clean_files,
             "total_files": len(clean_files),
@@ -290,9 +302,11 @@ class A2TJobManager:
         }
 
         ev = threading.Event()
+        fb_ev = threading.Event()
         with self._lock:
             self._jobs[job_id] = job
             self._cancel_events[job_id] = ev
+            self._fallback_cpu_events[job_id] = fb_ev
             self._save_job_locked(job)
 
         t = threading.Thread(
@@ -320,6 +334,20 @@ class A2TJobManager:
             self._save_job_locked(job)
         return True
 
+    def fallback_job_to_cpu(self, job_id: str) -> bool:
+        """Immediately break out of waiting_gpu queue and switch to Free CPU."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job.get("status") != "waiting_gpu" or job.get("mode") != "free":
+                return False
+            fb_ev = self._fallback_cpu_events.get(job_id)
+            if fb_ev:
+                fb_ev.set()
+            job["stage_label"] = "正在立即切换至免费 CPU..."
+            job["logs"].append(f"{_ts_prefix()} ⚡ 收到指令：不等 GPU 了，立即切换至免费 CPU (asr-cpu-task)！")
+            self._save_job_locked(job)
+        return True
+
     def delete_job(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -340,11 +368,15 @@ class A2TJobManager:
                 ev.set()
             timers = list(self._idle_stop_timers.values())
             self._idle_stop_timers.clear()
+            threads = list(self._threads.values())
         for tm in timers:
             try:
                 tm.cancel()
             except Exception:
                 pass
+        for t in threads:
+            if t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=2.0)
 
     def _schedule_pro_idle_stop(self, account: str, session_name: str, job_id: str) -> None:
         key = (account, session_name)
@@ -386,20 +418,33 @@ class A2TJobManager:
         fallback_chain: Sequence[Optional[str]],
         session_name: str,
         cancel_ev: threading.Event,
+        fallback_cpu_ev: Optional[threading.Event] = None,
+        mode: str = "free",
+        wait_gpu_enabled: bool = True,
+        wait_gpu_interval_sec: float = 60.0,
+        wait_gpu_max_minutes: float = 30.0,
+        wait_gpu_fallback_cpu: bool = True,
     ) -> Tuple[str, Optional[str], str]:
-        """Try candidate accounts & hardware fallback chain; returns (account, active_gpu, session_name)."""
+        """Try candidate accounts & hardware fallback chain with optional low-frequency GPU sniping queue."""
+        gpu_targets = [h for h in fallback_chain if h is not None]
+        allow_cpu = any(h is None for h in fallback_chain)
         last_err = "未能分配到可用 Colab 运行时"
-        for hw in fallback_chain:
+
+        def _try_once(hw: Optional[str], sess: str) -> Tuple[Optional[Tuple[str, Optional[str], str]], bool, str]:
             hw_label = hw or "CPU"
+            saw_retryable = False
+            local_err = last_err
             for acc in candidate_accounts:
                 if cancel_ev.is_set():
                     raise RuntimeError("任务已取消")
-                self._cancel_pro_idle_stop(acc, session_name)
-                self._append_log(job_id, f"🔌 正在为账号 [{acc}] 分配 {hw_label} 运行时（会话 {session_name}）...")
+                if fallback_cpu_ev and fallback_cpu_ev.is_set() and hw is not None:
+                    return None, False, "用户手动切换免费 CPU"
+                self._cancel_pro_idle_stop(acc, sess)
+                self._append_log(job_id, f"🔌 正在为账号 [{acc}] 分配 {hw_label} 运行时（会话 {sess}）...")
                 try:
                     res = self.adapter.create_runtime(
                         account=acc,
-                        session_name=session_name,
+                        session_name=sess,
                         gpu=hw,
                         high_mem=False,
                     )
@@ -412,13 +457,96 @@ class A2TJobManager:
                         job_id,
                         f"✅ 账号 [{acc}] {actual_label} 运行时已就绪{'（复用热机）' if reused else ''}。",
                     )
-                    return acc, (str(actual_gpu).upper() if actual_gpu else None), session_name
+                    return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
                 except Exception as exc:
-                    last_err = f"{acc} ({hw_label}): {exc}"
+                    local_err = f"{acc} ({hw_label}): {exc}"
                     if _is_retryable_gpu_error(str(exc), getattr(exc, "code", "")):
-                        self._append_log(job_id, f"⚠️ 账号 [{acc}] {hw_label} 暂不可用（{exc}），自动尝试下一个候选项...")
+                        saw_retryable = True
+                        self._append_log(job_id, f"⚠️ 账号 [{acc}] {hw_label} 暂不可用（{exc}）")
                         continue
                     self._append_log(job_id, f"❌ 账号 [{acc}] {hw_label} 分配失败：{exc}")
+            return None, saw_retryable, local_err
+
+        # Phase 1: Try GPU targets (with optional low-frequency waiting_gpu queue on 503/capacity)
+        if gpu_targets:
+            primary_label = gpu_targets[0]
+            max_wait_sec = max(0.5, float(wait_gpu_max_minutes or 30.0) * 60.0)
+            interval_sec = max(0.05, float(wait_gpu_interval_sec or 60.0))
+            wait_started = time.monotonic()
+            attempt = 0
+
+            while True:
+                attempt += 1
+                any_retryable = False
+                for hw in gpu_targets:
+                    got, retryable, err_txt = _try_once(hw, session_name)
+                    if got is not None:
+                        return got
+                    if err_txt:
+                        last_err = err_txt
+                    any_retryable = any_retryable or retryable
+                    if fallback_cpu_ev and fallback_cpu_ev.is_set():
+                        break
+
+                if cancel_ev.is_set():
+                    raise RuntimeError("任务已取消")
+                if fallback_cpu_ev and fallback_cpu_ev.is_set():
+                    break
+                if (not wait_gpu_enabled) or (not any_retryable):
+                    break
+
+                elapsed = time.monotonic() - wait_started
+                if elapsed >= max_wait_sec:
+                    self._append_log(
+                        job_id,
+                        f"⏱️ 排队等待 {primary_label} 已达上限（{wait_gpu_max_minutes:g} 分钟），共尝试 {attempt} 次仍无空闲卡。",
+                    )
+                    break
+
+                elapsed_min = elapsed / 60.0
+                stage_msg = (
+                    f"没有空闲的 {primary_label}，正在低频排队（第 {attempt} 次询问 · "
+                    f"已等 {elapsed_min:.1f}/{wait_gpu_max_minutes:g} 分钟，不耗算力）"
+                )
+                self._update_job(
+                    job_id,
+                    status="waiting_gpu",
+                    stage_label=stage_msg,
+                    wait_attempt=attempt,
+                    wait_elapsed_sec=round(elapsed, 1),
+                    wait_max_sec=round(max_wait_sec, 1),
+                )
+                if attempt == 1:
+                    self._append_log(
+                        job_id,
+                        f"🕒 没有空闲的 {primary_label}，已进入后台低频排队（约每 {interval_sec:g}s 询问一次，上限 {wait_gpu_max_minutes:g} 分钟，等待期间不分配机器不烧算力；可随时取消或切换 CPU）。",
+                    )
+
+                # Interruptible sleep so cancel or fallback-cpu responds immediately
+                sleep_deadline = min(time.monotonic() + interval_sec, wait_started + max_wait_sec)
+                while time.monotonic() < sleep_deadline:
+                    if cancel_ev.is_set():
+                        raise RuntimeError("任务已取消")
+                    if fallback_cpu_ev and fallback_cpu_ev.is_set():
+                        break
+                    step = min(0.25, max(0.01, sleep_deadline - time.monotonic()))
+                    time.sleep(step)
+                if fallback_cpu_ev and fallback_cpu_ev.is_set():
+                    break
+
+        # Phase 2: CPU execution (either directly requested, user clicked fallback-cpu, or Free timeout auto-fallback)
+        user_forced_cpu = bool(fallback_cpu_ev and fallback_cpu_ev.is_set() and mode == "free")
+        if allow_cpu and (not gpu_targets or user_forced_cpu or (mode == "free" and wait_gpu_fallback_cpu)):
+            cpu_sess = "asr-cpu-task" if session_name != "asr-cpu-task" else session_name
+            if gpu_targets:
+                self._update_job(job_id, status="provisioning", stage_label="正在切换至免费 CPU 运行时...")
+                self._append_log(job_id, "🔄 切换至免费 CPU (asr-cpu-task) 继续执行转写...")
+            got, _, err_txt = _try_once(None, cpu_sess)
+            if got is not None:
+                return got
+            if err_txt:
+                last_err = err_txt
+
         raise RuntimeError(last_err)
 
     def _run_shard_worker(
@@ -436,6 +564,11 @@ class A2TJobManager:
         keep_free_warm: bool,
         funasr_script: Path,
         cancel_ev: threading.Event,
+        fallback_cpu_ev: Optional[threading.Event] = None,
+        wait_gpu_enabled: bool = True,
+        wait_gpu_interval_sec: float = 60.0,
+        wait_gpu_max_minutes: float = 30.0,
+        wait_gpu_fallback_cpu: bool = True,
     ) -> List[Dict[str, Any]]:
         """Run one shard of files on one allocated Colab runtime and download transcripts."""
         base_sess = "asr-cpu-task" if (fallback_chain and fallback_chain[0] is None) else self.default_session_name
@@ -447,6 +580,12 @@ class A2TJobManager:
             fallback_chain=fallback_chain,
             session_name=session_name,
             cancel_ev=cancel_ev,
+            fallback_cpu_ev=fallback_cpu_ev,
+            mode=mode,
+            wait_gpu_enabled=wait_gpu_enabled,
+            wait_gpu_interval_sec=wait_gpu_interval_sec,
+            wait_gpu_max_minutes=wait_gpu_max_minutes,
+            wait_gpu_fallback_cpu=wait_gpu_fallback_cpu,
         )
         hw_label = active_gpu or "CPU"
         with self._lock:
@@ -712,6 +851,7 @@ class A2TJobManager:
             return
         with self._lock:
             cancel_ev = self._cancel_events.get(job_id) or threading.Event()
+            fallback_cpu_ev = self._fallback_cpu_events.get(job_id) or threading.Event()
 
         try:
             funasr_script = self.engine.resolve_funasr_script()
@@ -728,6 +868,10 @@ class A2TJobManager:
             pro_auto_stop = bool(job.get("pro_auto_stop", True))
             keep_free_warm = bool(job.get("keep_free_warm", True))
             parallel_accounts = bool(job.get("parallel_accounts", True))
+            wait_gpu_enabled = bool(job.get("wait_gpu_enabled", True))
+            wait_gpu_interval_sec = float(job.get("wait_gpu_interval_sec", 60.0))
+            wait_gpu_max_minutes = float(job.get("wait_gpu_max_minutes", 30.0))
+            wait_gpu_fallback_cpu = bool(job.get("wait_gpu_fallback_cpu", True))
 
             use_parallel = parallel_accounts and len(files) > 1 and len(accounts) > 1
             all_results: List[Dict[str, Any]] = []
@@ -754,6 +898,11 @@ class A2TJobManager:
                             keep_free_warm=keep_free_warm,
                             funasr_script=funasr_script,
                             cancel_ev=cancel_ev,
+                            fallback_cpu_ev=fallback_cpu_ev,
+                            wait_gpu_enabled=wait_gpu_enabled,
+                            wait_gpu_interval_sec=wait_gpu_interval_sec,
+                            wait_gpu_max_minutes=wait_gpu_max_minutes,
+                            wait_gpu_fallback_cpu=wait_gpu_fallback_cpu,
                         )
                         futures[fut] = s_idx
                     for fut in as_completed(futures):
@@ -774,12 +923,18 @@ class A2TJobManager:
                     keep_free_warm=keep_free_warm,
                     funasr_script=funasr_script,
                     cancel_ev=cancel_ev,
+                    fallback_cpu_ev=fallback_cpu_ev,
+                    wait_gpu_enabled=wait_gpu_enabled,
+                    wait_gpu_interval_sec=wait_gpu_interval_sec,
+                    wait_gpu_max_minutes=wait_gpu_max_minutes,
+                    wait_gpu_fallback_cpu=wait_gpu_fallback_cpu,
                 )
 
             if cancel_ev.is_set():
                 self._update_job(job_id, status="cancelled", stage_label="任务已取消", finished_at=_now_iso())
                 return
 
+            self._append_log(job_id, f"✅ 任务圆满完成！共输出 {len(all_results)} 份转写文稿，可在审校台点击时间戳回听并导出。")
             self._update_job(
                 job_id,
                 status="completed",
@@ -790,7 +945,6 @@ class A2TJobManager:
                 results=all_results,
                 finished_at=_now_iso(),
             )
-            self._append_log(job_id, f"✅ 任务圆满完成！共输出 {len(all_results)} 份转写文稿，可在审校台点击时间戳回听并导出。")
         except Exception as exc:
             if cancel_ev.is_set():
                 self._update_job(job_id, status="cancelled", stage_label="任务已取消", finished_at=_now_iso())
