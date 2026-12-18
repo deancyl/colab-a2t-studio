@@ -520,6 +520,71 @@ class TestEndToEndAPI(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(client.get(f"/api/a2t/jobs/{jid_a}").json()["job"]["status"], "cancelled")
 
+    def test_fail_fast_on_412_and_quota_without_entering_waiting_gpu(self) -> None:
+        from src.modules.a2t.job_manager import _is_retryable_gpu_error
+
+        self.assertTrue(_is_retryable_gpu_error("HTTP 503 Service Unavailable"))
+        self.assertTrue(_is_retryable_gpu_error("NO_RUNTIMES capacity temporarily unavailable"))
+        self.assertFalse(_is_retryable_gpu_error("HTTP 412 Too many assignments"))
+        self.assertFalse(_is_retryable_gpu_error("Quota exceeded: usage limit reached"))
+        self.assertFalse(_is_retryable_gpu_error("GPU_INELIGIBLE: cannot assign T4"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            demo_audio = tdir / "demo.wav"
+            demo_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            class Fail412Adapter(FakeColabAdapter):
+                def __init__(self, accounts):
+                    super().__init__(accounts=accounts)
+                    self.attempts = 0
+
+                def create_runtime(self, *, account=None, session_name=None, gpu=None, high_mem=False):
+                    if gpu is not None:
+                        self.attempts += 1
+                        raise RuntimeError("HTTP 412 Too many assignments")
+                    return super().create_runtime(account=account, session_name=session_name, gpu=gpu, high_mem=high_mem)
+
+            adapter = Fail412Adapter(accounts=[{"account": "pro_1", "tier": "pro", "ccu_balance": 50.0}])
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 30.0, "size_mb": 0.01}],
+                    "mode": "pro",
+                    "pro_gpu": "L4",
+                    "selected_accounts": ["pro_1"],
+                    "wait_gpu_enabled": True,
+                    "wait_gpu_interval_sec": 30.0,
+                    "wait_gpu_max_minutes": 10.0,
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "failed")
+            self.assertEqual(adapter.attempts, 1)
+            self.assertIn("412", str(final_job.get("error") or ""))
+
 
 if __name__ == "__main__":
     unittest.main()

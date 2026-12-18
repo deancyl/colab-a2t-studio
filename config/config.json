@@ -1,7 +1,7 @@
 {
   "name": "colab-a2t-gui",
   "title": "Colab A2T Studio",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "port": 18805,
   "colab_bridge_dir": "",
   "engine_dir": "",

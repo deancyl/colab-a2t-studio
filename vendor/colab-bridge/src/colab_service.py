@@ -40,6 +40,7 @@ try:
         BridgeConfig,
         ColabBridgeError,
         ExecutionResult,
+        PendingAssignRecord,
         SessionNotFoundError,
         SessionRecord,
         parse_iso_datetime,
@@ -72,6 +73,7 @@ except (ImportError, ValueError):
         BridgeConfig,
         ColabBridgeError,
         ExecutionResult,
+        PendingAssignRecord,
         SessionNotFoundError,
         SessionRecord,
         parse_iso_datetime,
@@ -328,12 +330,92 @@ class ColabService:
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 
+    def reconcile_pending_assigns(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        min_age_sec: float = 90.0,
+    ) -> List[Dict[str, Any]]:
+        """Reconcile stale pre-registered assigns against Colab so interrupted Pro assigns don't leak CCUs."""
+        cur_now = now or datetime.now(timezone.utc)
+        busy = self._busy_accounts_snapshot()
+        reconciled: List[Dict[str, Any]] = []
+
+        for pending in self.repo.list_pending_assigns():
+            if pending.account in busy:
+                continue
+            created_dt = parse_iso_datetime(pending.created_at)
+            if created_dt is not None and (cur_now - created_dt).total_seconds() < min_age_sec:
+                continue
+            try:
+                client = self._client_factory(pending.account)
+                list_fn = getattr(client, "list_assignments", None)
+                if not callable(list_fn):
+                    continue
+                assignments = list_fn() or []
+            except Exception as exc:
+                logger.debug("Pending assign reconcile skipped for '%s': %s", pending.account, exc)
+                continue
+
+            local_by_ep = {s.endpoint: s for s in self.repo.list_sessions(pending.account)}
+            target_acc = (pending.accelerator or "NONE").upper()
+            matched = None
+            for item in assignments:
+                if item.endpoint in local_by_ep:
+                    continue
+                if _accelerator_to_str(getattr(item, "accelerator", "")).upper() == target_acc:
+                    matched = item
+                    break
+
+            if matched is not None:
+                proxy = matched.runtime_proxy_info
+                exp_at = proxy.expires_at().isoformat() if hasattr(proxy, "expires_at") else None
+                sess_name = pending.session_name
+                if self.repo.get_session(pending.account, sess_name) is not None:
+                    sess_name = f"s-{uuid.uuid4().hex[:8]}"
+                record = SessionRecord(
+                    account=pending.account,
+                    session_name=sess_name,
+                    endpoint=matched.endpoint,
+                    notebook_hash=pending.notebook_hash or str(uuid.uuid4()),
+                    url=proxy.url,
+                    token=proxy.token,
+                    token_expires_at=exp_at,
+                    accelerator=_accelerator_to_str(getattr(matched, "accelerator", pending.accelerator)),
+                    variant=_variant_to_str(getattr(matched, "variant", pending.variant)),
+                    machine_shape=_shape_value_to_label(getattr(matched, "machine_shape", 0)),
+                    created_at=pending.created_at,
+                    last_used_at=pending.created_at,
+                )
+                self.repo.upsert_session(record)
+                reconciled.append(
+                    {
+                        "account": pending.account,
+                        "session_name": sess_name,
+                        "endpoint": matched.endpoint,
+                        "action": "adopted_orphan",
+                    }
+                )
+            else:
+                reconciled.append(
+                    {
+                        "account": pending.account,
+                        "session_name": pending.session_name,
+                        "action": "cleared_absent",
+                    }
+                )
+            self.repo.remove_pending_assign(pending.account, pending.session_name)
+
+        return reconciled
+
     def reap_idle_pro_sessions(self, *, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """Unassign idle Pro sessions exceeding pro_idle_ttl_sec; never touches Free accounts."""
         ttl = int(self.config.pro_idle_ttl_sec)
         if ttl <= 0:
             return []
         cur_now = now or datetime.now(timezone.utc)
+        with contextlib.suppress(Exception):
+            self.reconcile_pending_assigns(now=cur_now)
         busy = self._busy_accounts_snapshot()
         reaped: List[Dict[str, Any]] = []
 
@@ -726,8 +808,6 @@ class ColabService:
         fallback_gpus: Optional[List[str]] = None,
         max_rounds: int = 4,
         retry_schedule_sec: Optional[Sequence[float]] = None,
-        wait_timeout_sec: int = 0,
-        wait_interval_sec: float = 60.0,
     ) -> Dict[str, Any]:
         """Battle-tested multi-round GPU sniping modeled on 30d8b257; Pro accounts default to L4."""
         eff_gpu = gpu
@@ -750,8 +830,6 @@ class ColabService:
             fallback_gpus=fallback_gpus,
             snipe_rounds=max(1, int(max_rounds)),
             retry_schedule_sec=retry_schedule_sec,
-            wait_timeout_sec=wait_timeout_sec,
-            wait_interval_sec=wait_interval_sec,
         )
 
     # ------------------------------------------------------------------
@@ -783,14 +861,8 @@ class ColabService:
         retry_schedule_sec: Optional[Sequence[float]] = None,
         probe_eligibility: bool = True,
         adopt_existing: bool = True,
-        wait_timeout_sec: int = 0,
-        wait_interval_sec: float = 60.0,
     ) -> Dict[str, Any]:
         rounds_cap = max(1, int(snipe_rounds))
-        wait_budget = max(0.0, float(wait_timeout_sec or 0))
-        wait_step = max(0.005, float(wait_interval_sec or 60.0))
-        started_ts = time.monotonic()
-        deadline_ts = started_ts + wait_budget if wait_budget > 0 else 0.0
         default_sched = (
             (15.0, 25.0, 45.0, 75.0, 90.0)
             if (gpu or "").strip().upper() in {"L4", "G4", "A100", "H100"}
@@ -799,11 +871,7 @@ class ColabService:
         sched = tuple(float(x) for x in (retry_schedule_sec if retry_schedule_sec is not None else default_sched))
 
         last_outer_err: Optional[Exception] = None
-        r_idx = 0
-        while True:
-            r_idx += 1
-            now_ts = time.monotonic()
-            has_more_rounds = (now_ts < deadline_ts) if wait_budget > 0 else (r_idx < rounds_cap)
+        for r_idx in range(1, rounds_cap + 1):
             try:
                 res = self._create_runtime_once(
                     account=account,
@@ -815,16 +883,14 @@ class ColabService:
                     fallback_gpus=fallback_gpus,
                     probe_eligibility=probe_eligibility,
                     adopt_existing=adopt_existing,
-                    record_rate_limit_cooldown=(not has_more_rounds),
+                    record_rate_limit_cooldown=(r_idx == rounds_cap),
                 )
-                if rounds_cap > 1 or wait_budget > 0:
+                if rounds_cap > 1:
                     res["snipe_rounds_used"] = r_idx
-                if wait_budget > 0:
-                    res["waited_sec"] = round(time.monotonic() - started_ts, 2)
                 return res
             except ColabBridgeError as exc:
                 last_outer_err = exc
-                if (not has_more_rounds) or exc.code in {
+                if r_idx >= rounds_cap or exc.code in {
                     "ACCOUNT_NOT_FOUND",
                     "SESSION_EXISTS",
                     "INVALID_HARDWARE_REQUEST",
@@ -832,15 +898,8 @@ class ColabService:
                     "NEED_AUTH",
                 }:
                     raise
-                if wait_budget > 0:
-                    remaining = deadline_ts - time.monotonic()
-                    if remaining <= 0:
-                        raise
-                    sleep_sec = min(remaining, max(0.005, wait_step * random.uniform(0.9, 1.1)))
-                else:
-                    base_wait = sched[min(r_idx - 1, len(sched) - 1)] if sched else 4.0
-                    sleep_sec = max(0.005, base_wait * random.uniform(0.85, 1.15))
-                time.sleep(sleep_sec)
+                base_wait = sched[min(r_idx - 1, len(sched) - 1)] if sched else 4.0
+                time.sleep(max(0.005, base_wait * random.uniform(0.85, 1.15)))
         assert last_outer_err is not None
         raise last_outer_err
 
@@ -1026,6 +1085,16 @@ class ColabService:
                             return adopted
 
             notebook_hash = uuid.uuid4()
+            pending_rec = PendingAssignRecord(
+                account=cand.account,
+                session_name=chosen_session,
+                notebook_hash=str(notebook_hash),
+                accelerator="NONE" if hw_label == "CPU" else hw_label,
+                variant=_variant_to_str(variant),
+                machine_shape=_shape_value_to_label(shape if shape is not None else 0),
+                created_at=utc_now_iso(),
+            )
+            self.repo.upsert_pending_assign(pending_rec)
             try:
                 client = self._client_factory(cand.account)
                 resp = client.assign(
@@ -1056,6 +1125,7 @@ class ColabService:
                     last_used_at=now_iso,
                 )
                 self.repo.upsert_session(record)
+                self.repo.remove_pending_assign(cand.account, chosen_session)
                 cand.last_used_at = now_iso
                 cand.assignments_count = max(0, cand.assignments_count + 1)
                 self.repo.upsert_account(cand, set_default_if_none=False)
@@ -1091,7 +1161,8 @@ class ColabService:
                     res_payload["warnings"] = warnings
                 return res_payload
             except Exception as exc:
-                if adopt_existing and self._is_adoptable_assign_error(exc):
+                is_ambiguous = self._is_adoptable_assign_error(exc)
+                if adopt_existing and is_ambiguous:
                     adopted = self.adopt_runtime(
                         cand.account,
                         session_name=chosen_session,
@@ -1100,8 +1171,11 @@ class ColabService:
                         high_mem=high_mem,
                     )
                     if adopted is not None:
+                        self.repo.remove_pending_assign(cand.account, chosen_session)
                         adopted["failover_history"] = failover_history
                         return adopted
+                if not is_ambiguous:
+                    self.repo.remove_pending_assign(cand.account, chosen_session)
 
                 last_error = exc
                 classified = classify_error_for_failover(exc, hardware_bucket=bucket)

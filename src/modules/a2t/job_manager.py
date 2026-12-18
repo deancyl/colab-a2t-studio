@@ -43,23 +43,62 @@ def _safe_filename(name: str, fallback: str = "audio") -> str:
     return cleaned or fallback
 
 
-def _is_retryable_gpu_error(msg: str, code: str = "") -> bool:
+def _classify_gpu_provision_error(msg: str, code: str = "") -> Tuple[str, str]:
+    """Classify GPU allocation errors: only true out-of-stock/capacity errors enter waiting_gpu."""
     low = f"{code} {msg}".lower()
-    return any(
+    if any(tok in low for tok in ("412", "too many", "too_many_assignments", "too_many_active_runtimes")):
+        return (
+            "too_many_runtimes",
+            "账号活跃运行时已达上限（HTTP 412）：请先在 Colab 网页端断开不用的运行时，或停止本机其它任务后重试。",
+        )
+    if any(tok in low for tok in ("401", "need_auth", "unauthorized", "invalid_grant", "unauthenticated", "re-authenticate")):
+        return (
+            "auth",
+            "账号登录授权已失效：请重新登录该 Colab 账号后再试。",
+        )
+    if any(
+        tok in low
+        for tok in (
+            "quota",
+            "usage limit",
+            "gpu_ineligible",
+            "ineligible",
+            "denylisted",
+            "permission_denied",
+            "insufficient",
+        )
+    ):
+        return (
+            "quota_or_ineligible",
+            "账号额度已用尽或当前规格不可用：请切换其它账号、等待额度恢复或改用免费 CPU。",
+        )
+    if any(
         tok in low
         for tok in (
             "503",
+            "502",
+            "504",
             "429",
-            "412",
             "service unavailable",
-            "quota",
-            "too many",
-            "cannot assign",
-            "exhausted",
+            "no_runtimes",
+            "no runtime",
             "no gpu",
             "capacity",
+            "cannot connect to gpu backend",
+            "cannot assign",
+            "resource_exhausted",
+            "resource exhausted",
+            "rate_limit",
+            "rate limit",
+            "temporarily unavailable",
         )
-    )
+    ):
+        return ("out_of_stock", "")
+    return ("other", "")
+
+
+def _is_retryable_gpu_error(msg: str, code: str = "") -> bool:
+    return _classify_gpu_provision_error(msg, code)[0] == "out_of_stock"
 
 
 def _balance_files_across_workers(files: Sequence[Dict[str, Any]], worker_count: int) -> List[List[Dict[str, Any]]]:
@@ -429,12 +468,15 @@ class A2TJobManager:
         gpu_targets = [h for h in fallback_chain if h is not None]
         allow_cpu = any(h is None for h in fallback_chain)
         last_err = "未能分配到可用 Colab 运行时"
+        hard_failed_accounts: set[str] = set()
 
         def _try_once(hw: Optional[str], sess: str) -> Tuple[Optional[Tuple[str, Optional[str], str]], bool, str]:
             hw_label = hw or "CPU"
             saw_retryable = False
             local_err = last_err
             for acc in candidate_accounts:
+                if acc in hard_failed_accounts:
+                    continue
                 if cancel_ev.is_set():
                     raise RuntimeError("任务已取消")
                 if fallback_cpu_ev and fallback_cpu_ev.is_set() and hw is not None:
@@ -459,12 +501,20 @@ class A2TJobManager:
                     )
                     return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
                 except Exception as exc:
-                    local_err = f"{acc} ({hw_label}): {exc}"
-                    if _is_retryable_gpu_error(str(exc), getattr(exc, "code", "")):
+                    err_kind, zh_hint = _classify_gpu_provision_error(str(exc), getattr(exc, "code", ""))
+                    if err_kind == "out_of_stock":
+                        local_err = f"{acc} ({hw_label}): {exc}"
                         saw_retryable = True
-                        self._append_log(job_id, f"⚠️ 账号 [{acc}] {hw_label} 暂不可用（{exc}）")
+                        self._append_log(job_id, f"⚠️ 账号 [{acc}] {hw_label} 暂时无空闲算力（{exc}）")
                         continue
-                    self._append_log(job_id, f"❌ 账号 [{acc}] {hw_label} 分配失败：{exc}")
+                    if err_kind in {"too_many_runtimes", "auth"}:
+                        hard_failed_accounts.add(acc)
+                    if zh_hint:
+                        local_err = f"{acc} ({hw_label}): {zh_hint}（原始信息：{exc}）"
+                        self._append_log(job_id, f"❌ 账号 [{acc}] {hw_label} 快速中止（不盲等）：{zh_hint}")
+                    else:
+                        local_err = f"{acc} ({hw_label}): {exc}"
+                        self._append_log(job_id, f"❌ 账号 [{acc}] {hw_label} 分配失败：{exc}")
             return None, saw_retryable, local_err
 
         # Phase 1: Try GPU targets (with optional low-frequency waiting_gpu queue on 503/capacity)
