@@ -23,7 +23,7 @@ try:
         SUPPORTED_MEDIA_EXTS,
         plan_hardware_route,
     )
-    from .job_manager import A2TJobManager, _safe_filename
+    from .job_manager import A2TJobManager, JobConflictError, _safe_filename
 except (ImportError, ValueError):
     from core.storage_utils import safe_decode  # type: ignore
     from modules.a2t.engine_bridge import (  # type: ignore
@@ -32,7 +32,7 @@ except (ImportError, ValueError):
         SUPPORTED_MEDIA_EXTS,
         plan_hardware_route,
     )
-    from modules.a2t.job_manager import A2TJobManager, _safe_filename  # type: ignore
+    from modules.a2t.job_manager import A2TJobManager, JobConflictError, _safe_filename  # type: ignore
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 ALLOWED_UPLOAD_EXTS = SUPPORTED_MEDIA_EXTS | SUPPORTED_ARCHIVE_EXTS
@@ -53,9 +53,15 @@ def _detect_colab_cli_info(adapter: Any) -> Dict[str, Any]:
         ver = importlib.metadata.version("google-colab-cli")
     except Exception:
         pass
-    if not ver and hasattr(adapter, "resolve_bridge_dir"):
+    if not ver:
+        bdir = None
         try:
-            bdir = adapter.resolve_bridge_dir()
+            if hasattr(adapter, "resolve_runtime_paths"):
+                rp = adapter.resolve_runtime_paths()
+                if isinstance(rp, dict):
+                    bdir = rp.get("home_dir")
+            if not bdir and hasattr(adapter, "resolve_bridge_dir"):
+                bdir = adapter.resolve_bridge_dir()
             if bdir:
                 sp = Path(bdir) / ".venv" / "Lib" / "site-packages"
                 if sp.is_dir():
@@ -246,21 +252,6 @@ def create_a2t_router(
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"获取 Colab 账号列表失败: {exc}") from exc
 
-        # Global conflict guard: warn/block if active jobs exist or accounts overlap
-        active_info = job_mgr.get_active_jobs_summary()
-        if active_info["count"] > 0:
-            overlap = sorted(set(active_info["accounts"]) & set(selected_accounts)) if selected_accounts else active_info["accounts"]
-            if overlap:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"当前已有进行中的转写任务占用账号 {', '.join(overlap)}，请等待完成或改选不重叠的账号。",
-                )
-            if not force_parallel:
-                raise HTTPException(
-                    status_code=409,
-                    detail="当前系统中存在进行中的转写任务，如需使用不重叠的账号并行执行，请在二次确认弹窗中确认并行。",
-                )
-
         try:
             job = job_mgr.create_job(
                 files=files,
@@ -279,7 +270,10 @@ def create_a2t_router(
                 wait_gpu_interval_sec=float(payload.get("wait_gpu_interval_sec", cfg.get("wait_gpu_interval_sec", 60.0))),
                 wait_gpu_max_minutes=float(payload.get("wait_gpu_max_minutes", cfg.get("wait_gpu_max_minutes", 30.0))),
                 wait_gpu_fallback_cpu=bool(payload.get("wait_gpu_fallback_cpu", cfg.get("wait_gpu_fallback_cpu", True))),
+                force_parallel=force_parallel,
             )
+        except JobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "job": job}

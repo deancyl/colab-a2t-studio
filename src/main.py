@@ -125,12 +125,14 @@ def create_app(
     engine = A2TEngineBridge(base_dir=BASE_DIR, engine_dir_override=str(cfg.get("engine_dir") or ""))
     jobs_dir = Path(str(cfg.get("jobs_dir") or (DATA_DIR / "jobs")))
     hotwords_file = Path(str(cfg.get("hotwords_file") or (DATA_DIR / "hotwords.txt")))
+    uploads_dir = Path(str(cfg.get("uploads_dir") or (DATA_DIR / "uploads")))
 
     job_mgr = A2TJobManager(
         adapter=adapter,
         engine=engine,
         jobs_dir=jobs_dir,
         hotwords_file=hotwords_file,
+        uploads_dir=uploads_dir,
         default_session_name=str(cfg.get("default_session_name") or "asr-studio-task"),
         poll_interval_sec=float(cfg.get("poll_interval_sec") or 3.5),
         pro_post_idle_stop_sec=float(cfg.get("pro_post_idle_stop_sec", 180.0)),
@@ -152,7 +154,7 @@ def create_app(
         runtime_state=rt_state,
         startup_build_id=STARTUP_BUILD_ID,
         on_open_gui=lambda url: launch_edge_app(url, app_title=SHELL_CFG.app_title, data_dir=DATA_DIR, log_fn=logger),
-        on_cleanup_runtime=job_mgr.shutdown,
+        on_cleanup_runtime=None,
     )
     app.include_router(
         create_a2t_router(

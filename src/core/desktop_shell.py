@@ -325,6 +325,33 @@ def create_shell_app(
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @api.post("/api/runtimes/stop-all")
+    def api_stop_all_runtimes():
+        stopped: List[str] = []
+        errors: List[str] = []
+        try:
+            acc_data = adapter.list_accounts(refresh_usage=False)
+            accounts = [
+                str(a.get("account") or a.get("name") or "").strip()
+                for a in (acc_data.get("accounts") if isinstance(acc_data, dict) else [])
+                if isinstance(a, dict)
+            ]
+            accounts = [a for a in accounts if a]
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"拉取账号列表失败: {exc}") from exc
+
+        def _stop_one(acct: str) -> None:
+            try:
+                adapter.stop_runtime(account=acct, session_name=None, stop_all_for_account=True)
+                stopped.append(acct)
+            except Exception as exc:
+                errors.append(f"{acct}: {exc}")
+
+        if accounts:
+            with ThreadPoolExecutor(max_workers=min(4, len(accounts))) as pool:
+                list(pool.map(_stop_one, accounts))
+        return {"ok": True, "stopped_accounts": sorted(stopped), "errors": errors}
+
     @api.post("/api/system/open-url")
     def api_open_url(payload: Dict[str, Any]):
         raw_url = str((payload or {}).get("url") or "").strip()
@@ -367,6 +394,9 @@ def create_shell_app(
         if isinstance(stop_ev, threading.Event):
             stop_ev.set()
         job_mgr.shutdown()
+        if hasattr(adapter, "close"):
+            with contextlib.suppress(Exception):
+                adapter.close()
         if callable(on_cleanup_runtime):
             on_cleanup_runtime()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()

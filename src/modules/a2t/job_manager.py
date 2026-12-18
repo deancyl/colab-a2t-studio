@@ -29,6 +29,10 @@ ACTIVE_JOB_STATUSES = frozenset({"queued", "preparing", "provisioning", "waiting
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
+class JobConflictError(ValueError):
+    """Raised atomically when a new job conflicts with active jobs or accounts."""
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -131,6 +135,7 @@ class A2TJobManager:
         engine: A2TEngineBridge,
         jobs_dir: Path,
         hotwords_file: Path,
+        uploads_dir: Optional[Path] = None,
         default_session_name: str = "asr-studio-task",
         poll_interval_sec: float = 3.5,
         pro_post_idle_stop_sec: float = 180.0,
@@ -139,6 +144,7 @@ class A2TJobManager:
         self.engine = engine
         self.jobs_dir = Path(jobs_dir).resolve()
         self.hotwords_file = Path(hotwords_file).resolve()
+        self.uploads_dir = Path(uploads_dir).resolve() if uploads_dir is not None else None
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.default_session_name = default_session_name or "asr-studio-task"
         self.poll_interval_sec = max(1.5, float(poll_interval_sec or 3.5))
@@ -150,8 +156,11 @@ class A2TJobManager:
         self._fallback_cpu_events: Dict[str, threading.Event] = {}
         self._retry_now_events: Dict[str, threading.Event] = {}
         self._threads: Dict[str, threading.Thread] = {}
+        self._shard_progress: Dict[str, Dict[int, float]] = {}
         self._idle_stop_timers: Dict[Tuple[str, str], threading.Timer] = {}
         self._load_existing_jobs()
+        if self.uploads_dir is not None:
+            self.cleanup_orphan_uploads(max_age_days=7.0)
 
     def _job_dir(self, job_id: str) -> Path:
         return self.jobs_dir / job_id
@@ -206,6 +215,66 @@ class A2TJobManager:
                 return
             job.update(fields)
             self._save_job_locked(job)
+
+    def _update_shard_progress(
+        self,
+        job_id: str,
+        shard_idx: int,
+        pct: float,
+        *,
+        total_shards: int = 1,
+        stage_label: str = "",
+        eta_sec: Optional[float] = None,
+    ) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return
+            prog_map = self._shard_progress.setdefault(job_id, {})
+            prog_map[shard_idx] = max(prog_map.get(shard_idx, 0.0), float(pct))
+            denom = max(1, int(total_shards), len(prog_map))
+            agg_pct = round(sum(prog_map.values()) / denom, 1)
+            job["progress_pct"] = min(99.0, max(float(job.get("progress_pct") or 0.0), agg_pct))
+            if stage_label:
+                job["stage_label"] = stage_label
+            if eta_sec is not None:
+                job["eta_sec"] = float(eta_sec)
+            self._save_job_locked(job)
+
+    def cleanup_orphan_uploads(self, max_age_days: float = 7.0) -> int:
+        """Remove stale directories in uploads_dir not referenced by any persisted job."""
+        if self.uploads_dir is None or not self.uploads_dir.is_dir():
+            return 0
+        referenced: set[Path] = set()
+        with self._lock:
+            for j in self._jobs.values():
+                for f in (j.get("files") or []):
+                    raw = str((f or {}).get("path") or "").strip()
+                    if raw:
+                        try:
+                            referenced.add(Path(raw).resolve())
+                        except OSError:
+                            continue
+        cutoff = time.time() - max(0.0, float(max_age_days)) * 86400.0
+        removed = 0
+        for entry in list(self.uploads_dir.iterdir()):
+            try:
+                resolved = entry.resolve()
+                if not resolved.is_relative_to(self.uploads_dir):
+                    continue
+                if entry.stat().st_mtime >= cutoff:
+                    continue
+                if entry.is_dir():
+                    if any(r.is_relative_to(resolved) for r in referenced):
+                        continue
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+                elif entry.is_file() and resolved not in referenced:
+                    entry.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                continue
+        return removed
 
     def list_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
         with self._lock:
@@ -265,6 +334,8 @@ class A2TJobManager:
         wait_gpu_interval_sec: float = 60.0,
         wait_gpu_max_minutes: float = 30.0,
         wait_gpu_fallback_cpu: bool = True,
+        force_parallel: bool = False,
+        check_conflicts: bool = True,
     ) -> Dict[str, Any]:
         clean_files: List[Dict[str, Any]] = []
         for idx, f in enumerate(files or []):
@@ -297,7 +368,6 @@ class A2TJobManager:
         hw_words = [str(w).strip() for w in (hotwords if hotwords is not None else self.read_hotwords()) if str(w).strip()]
         job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         jdir = self._job_dir(job_id)
-        (jdir / "outputs").mkdir(parents=True, exist_ok=True)
 
         job: Dict[str, Any] = {
             "job_id": job_id,
@@ -347,6 +417,25 @@ class A2TJobManager:
         fb_ev = threading.Event()
         rn_ev = threading.Event()
         with self._lock:
+            if check_conflicts:
+                active = [j for j in self._jobs.values() if j.get("status") in ACTIVE_JOB_STATUSES]
+                if active:
+                    active_accs: List[str] = []
+                    for j in active:
+                        for acc in (j.get("assigned_accounts") or j.get("selected_accounts") or []):
+                            if acc and acc not in active_accs:
+                                active_accs.append(str(acc))
+                    req_accs = list(selected_accounts or []) or eligible
+                    overlap = sorted(set(active_accs) & set(req_accs))
+                    if overlap:
+                        raise JobConflictError(
+                            f"当前已有进行中的转写任务占用账号 {', '.join(overlap)}，请等待完成或改选不重叠的账号。"
+                        )
+                    if not force_parallel:
+                        raise JobConflictError(
+                            "当前系统中存在进行中的转写任务，如需使用不重叠的账号并行执行，请在二次确认弹窗中确认并行。"
+                        )
+            (jdir / "outputs").mkdir(parents=True, exist_ok=True)
             self._jobs[job_id] = job
             self._cancel_events[job_id] = ev
             self._fallback_cpu_events[job_id] = fb_ev
@@ -407,6 +496,7 @@ class A2TJobManager:
         return True
 
     def delete_job(self, job_id: str) -> bool:
+        upload_candidates: List[Path] = []
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:
@@ -415,9 +505,43 @@ class A2TJobManager:
                 raise ValueError("进行中的任务不可直接删除，请先取消。")
             self._jobs.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
+            self._fallback_cpu_events.pop(job_id, None)
+            self._retry_now_events.pop(job_id, None)
+            self._threads.pop(job_id, None)
+            self._shard_progress.pop(job_id, None)
+            if self.uploads_dir is not None:
+                still_used: set[Path] = set()
+                for other in self._jobs.values():
+                    for f in (other.get("files") or []):
+                        raw = str((f or {}).get("path") or "").strip()
+                        if raw:
+                            try:
+                                still_used.add(Path(raw).resolve())
+                            except OSError:
+                                continue
+                for f in (job.get("files") or []):
+                    raw = str((f or {}).get("path") or "").strip()
+                    if not raw:
+                        continue
+                    try:
+                        p = Path(raw).resolve()
+                        if p.is_relative_to(self.uploads_dir) and p not in still_used:
+                            upload_candidates.append(p)
+                    except OSError:
+                        continue
         jdir = self._job_dir(job_id)
         if jdir.is_dir():
             shutil.rmtree(jdir, ignore_errors=True)
+        for up in upload_candidates:
+            try:
+                if up.is_file():
+                    up.unlink(missing_ok=True)
+                parent = up.parent
+                if self.uploads_dir is not None and parent != self.uploads_dir and parent.is_relative_to(self.uploads_dir):
+                    if parent.is_dir() and not any(parent.iterdir()):
+                        parent.rmdir()
+            except OSError:
+                continue
         return True
 
     def shutdown(self) -> None:
@@ -523,10 +647,12 @@ class A2TJobManager:
                             except Exception:
                                 adopted = None
                             if isinstance(adopted, dict) and adopted.get("adopted"):
-                                actual_gpu = adopted.get("gpu") or hw
-                                actual_label = str(actual_gpu or "CPU").upper()
-                                self._append_log(job_id, f"♻️ 已自动领养账号 [{acc}] 现有 {actual_label} 运行时，免排队不撞 412。")
-                                return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
+                                actual_hw = adopted.get("hardware") or adopted.get("gpu") or hw
+                                actual_label = str(actual_hw or "CPU").upper()
+                                adopted_sess = str(adopted.get("session_name") or sess).strip() or sess
+                                norm_gpu = None if actual_label in {"", "CPU", "NONE"} else actual_label
+                                self._append_log(job_id, f"♻️ 已自动领养账号 [{acc}] 现有 {actual_label} 运行时（{adopted_sess}），免排队不撞 412。")
+                                return (acc, norm_gpu, adopted_sess), False, ""
 
                 self._append_log(job_id, f"🔌 正在为账号 [{acc}] 分配 {hw_label} 运行时（会话 {sess}）...")
                 if mode == "pro":
@@ -562,9 +688,12 @@ class A2TJobManager:
                         except Exception:
                             adopted = None
                         if isinstance(adopted, dict) and adopted.get("adopted"):
-                            actual_gpu = adopted.get("gpu") or hw
-                            self._append_log(job_id, f"♻️ 分配请求超时后已成功领养账号 [{acc}] 云端实例。")
-                            return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
+                            actual_hw = adopted.get("hardware") or adopted.get("gpu") or hw
+                            actual_label = str(actual_hw or "CPU").upper()
+                            adopted_sess = str(adopted.get("session_name") or sess).strip() or sess
+                            norm_gpu = None if actual_label in {"", "CPU", "NONE"} else actual_label
+                            self._append_log(job_id, f"♻️ 分配请求超时后已成功领养账号 [{acc}] 云端实例（{adopted_sess}）。")
+                            return (acc, norm_gpu, adopted_sess), False, ""
                     err_kind, zh_hint = _classify_gpu_provision_error(err_str, getattr(exc, "code", ""))
                     if err_kind == "out_of_stock":
                         local_err = f"{acc} ({hw_label}): {exc}"
@@ -664,7 +793,7 @@ class A2TJobManager:
         # Phase 2: CPU execution (either directly requested, user clicked fallback-cpu, or Free timeout auto-fallback)
         user_forced_cpu = bool(fallback_cpu_ev and fallback_cpu_ev.is_set() and mode == "free")
         if allow_cpu and (not gpu_targets or user_forced_cpu or (mode == "free" and wait_gpu_fallback_cpu)):
-            cpu_sess = "asr-cpu-task" if session_name != "asr-cpu-task" else session_name
+            cpu_sess = session_name if session_name.startswith("asr-cpu-task") else "asr-cpu-task"
             if gpu_targets:
                 self._update_job(job_id, status="provisioning", stage_label="正在切换至免费 CPU 运行时...")
                 self._append_log(job_id, "🔄 切换至免费 CPU (asr-cpu-task) 继续执行转写...")
@@ -681,6 +810,7 @@ class A2TJobManager:
         *,
         job_id: str,
         shard_idx: int,
+        total_shards: int = 1,
         shard_files: Sequence[Dict[str, Any]],
         candidate_accounts: Sequence[str],
         fallback_chain: Sequence[Optional[str]],
@@ -858,10 +988,12 @@ class A2TJobManager:
                     except (TypeError, ValueError):
                         pass
 
-                self._update_job(
+                self._update_shard_progress(
                     job_id,
+                    shard_idx,
+                    pct,
+                    total_shards=total_shards,
                     stage_label=label,
-                    progress_pct=pct,
                     eta_sec=float(eta) if eta is not None else None,
                 )
                 if label != last_stage_msg:
@@ -948,6 +1080,7 @@ class A2TJobManager:
                 })
 
             worker_succeeded = True
+            self._update_shard_progress(job_id, shard_idx, 100.0, total_shards=total_shards)
             self._append_log(job_id, f"🎉 账号 [{account}] ({hw_label}) 完成 {len(shard_results)} 个文件转写并已落盘。")
             return shard_results
         finally:
@@ -1005,8 +1138,10 @@ class A2TJobManager:
 
             if use_parallel:
                 shards = _balance_files_across_workers(files, len(accounts))
-                self._append_log(job_id, f"⚡ 多号并行分片：{len(files)} 个文件均衡分配至 {len(shards)} 个账号并发转写。")
-                with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+                total_shards = len(shards)
+                shard_errors: List[str] = []
+                self._append_log(job_id, f"⚡ 多号并行分片：{len(files)} 个文件均衡分配至 {total_shards} 个账号并发转写。")
+                with ThreadPoolExecutor(max_workers=total_shards) as pool:
                     futures = {}
                     for s_idx, s_files in enumerate(shards):
                         # Put assigned account first, keep others as failover tail
@@ -1015,6 +1150,7 @@ class A2TJobManager:
                             self._run_shard_worker,
                             job_id=job_id,
                             shard_idx=s_idx,
+                            total_shards=total_shards,
                             shard_files=s_files,
                             candidate_accounts=ordered_accs,
                             fallback_chain=fallback_chain,
@@ -1033,9 +1169,34 @@ class A2TJobManager:
                         )
                         futures[fut] = s_idx
                     for fut in as_completed(futures):
-                        res_list = fut.result()
-                        all_results.extend(res_list)
-                        self._update_job(job_id, completed_files=len(all_results))
+                        s_idx = futures[fut]
+                        try:
+                            res_list = fut.result()
+                            all_results.extend(res_list)
+                            self._update_job(job_id, completed_files=len(all_results), results=list(all_results))
+                        except Exception as shard_exc:
+                            if cancel_ev.is_set():
+                                raise
+                            err_msg = f"分片 #{s_idx + 1} 失败：{shard_exc}"
+                            shard_errors.append(err_msg)
+                            self._append_log(job_id, f"⚠️ {err_msg}（已保留其它分片成果）")
+                if shard_errors and not all_results:
+                    raise RuntimeError("；".join(shard_errors))
+                if shard_errors and all_results and not cancel_ev.is_set():
+                    summary_err = "；".join(shard_errors)
+                    self._append_log(job_id, f"⚠️ 任务部分完成：已保存 {len(all_results)} 份成功文稿；{summary_err}")
+                    self._update_job(
+                        job_id,
+                        status="completed",
+                        stage_label=f"部分完成（成功 {len(all_results)}/{len(files)} 个文件）",
+                        progress_pct=100.0,
+                        eta_sec=0.0,
+                        completed_files=len(all_results),
+                        results=all_results,
+                        error=summary_err,
+                        finished_at=_now_iso(),
+                    )
+                    return
             else:
                 all_results = self._run_shard_worker(
                     job_id=job_id,

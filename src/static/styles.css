@@ -406,3 +406,10 @@ body {
 .wait-gpu-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .input-num { width: 58px; padding: 3px 6px; font-size: 12px; text-align: center; }
 .job-row-err { font-size: 11px; color: #fca5a5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-row-right { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.job-del-btn {
+  background: none; border: none; color: var(--muted); cursor: pointer;
+  font-size: 11px; line-height: 1; padding: 2px 4px; border-radius: 4px;
+}
+.job-del-btn:hover { color: var(--danger); background: rgba(239, 68, 68, 0.16); }
+.btn-dirty { box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.65); }

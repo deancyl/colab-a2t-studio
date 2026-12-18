@@ -24,8 +24,9 @@
     renderedLogPlain: true,
     renderedLogCount: 0,
     loginFlowId: "",
-    pendingJobPayload: null,
     formDirty: false,
+    reviewDirty: false,
+    submittingJob: false,
     toastTimer: null,
   };
 
@@ -92,12 +93,36 @@
     } catch (_) {}
   }
 
+  function syncPresetHighlight() {
+    const mode = state.mode;
+    const strat = $("selFreeStrategy").value;
+    const useSpk = $("chkUseSpk").checked;
+    let activeKey = "";
+    if (mode === "free") {
+      if (strat === "cpu") activeKey = "cpu_only";
+      else if (strat === "auto") activeKey = useSpk ? "meeting" : "solo";
+    }
+    document.querySelectorAll("#presetGrid .preset-card").forEach((c) => {
+      c.classList.toggle("active", Boolean(activeKey) && c.dataset.preset === activeKey);
+    });
+  }
+
+  function setReviewDirty(flag) {
+    state.reviewDirty = Boolean(flag);
+    const btn = $("btnSaveReview");
+    if (btn) {
+      btn.textContent = state.reviewDirty ? "💾 保存审校修订 *" : "💾 保存审校修订";
+      btn.classList.toggle("btn-dirty", state.reviewDirty);
+    }
+  }
+
   function applyModeUI(mode, persist = false) {
     state.mode = mode === "pro" ? "pro" : "free";
     $("tabModeFree").classList.toggle("active", state.mode === "free");
     $("tabModePro").classList.toggle("active", state.mode === "pro");
     $("freeOptionsBox").classList.toggle("hidden", state.mode !== "free");
     $("proOptionsBox").classList.toggle("hidden", state.mode !== "pro");
+    syncPresetHighlight();
     renderAccounts();
     updateRoutePreview();
     if (persist) saveConfigPatch({ preferred_mode: state.mode });
@@ -264,11 +289,15 @@
         const title = (j.files && j.files.length)
           ? (j.files.length === 1 ? j.files[0].name : `${j.files[0].name} 等 ${j.files.length} 个文件`)
           : j.job_id;
+        const isTerminal = ["completed", "failed", "cancelled"].includes(j.status);
         return `
           <div class="job-row ${active}" data-jid="${escapeHtml(j.job_id)}">
             <div class="job-row-top">
               <span class="file-chip-name" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-              <span class="${statusBadgeClass(j.status)}">${statusZh(j.status)}</span>
+              <span class="job-row-right">
+                <span class="${statusBadgeClass(j.status)}">${statusZh(j.status)}</span>
+                ${isTerminal ? `<button type="button" class="job-del-btn" data-jid="${escapeHtml(j.job_id)}" title="删除该历史任务">✕</button>` : ""}
+              </span>
             </div>
             <div class="job-row-sub">
               <span>${escapeHtml(j.mode === "pro" ? "Pro" : "Free")} · ${escapeHtml(j.primary_gpu || "CPU")}</span>
@@ -280,6 +309,28 @@
       .join("");
     box.querySelectorAll(".job-row").forEach((row) => {
       row.addEventListener("click", () => selectJob(row.dataset.jid));
+    });
+    box.querySelectorAll(".job-del-btn").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const jid = btn.dataset.jid || "";
+        if (!jid) return;
+        if (!window.confirm("确定删除这条历史任务记录及本地输出文稿吗？")) return;
+        try {
+          await api(`/api/a2t/jobs/${encodeURIComponent(jid)}`, { method: "DELETE" });
+          if (state.activeJobId === jid) {
+            state.activeJobId = "";
+            state.activeJob = null;
+            state.reviewItems = [];
+            renderActiveJobMonitor();
+            renderReviewWorkspace();
+          }
+          toast("🗑️ 已删除历史任务");
+          await pollJobs();
+        } catch (err) {
+          toast(`删除失败: ${err.message}`);
+        }
+      });
     });
   }
 
@@ -420,10 +471,36 @@
     if (!it) {
       state.reviewSpeakerMap = {};
       state.reviewTextOverrides = {};
+      setReviewDirty(false);
       return;
     }
     state.reviewSpeakerMap = Object.assign({}, it.speaker_map || {});
     state.reviewTextOverrides = Object.assign({}, it.text_overrides || {});
+    setReviewDirty(false);
+  }
+
+  async function saveCurrentReview(silent = false) {
+    const item = currentReviewItem();
+    if (!item || !state.activeJobId) return false;
+    try {
+      await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          file_key: item.file_key,
+          speaker_map: state.reviewSpeakerMap,
+          text_overrides: state.reviewTextOverrides,
+        }),
+      });
+      item.speaker_map = Object.assign({}, state.reviewSpeakerMap);
+      item.text_overrides = Object.assign({}, state.reviewTextOverrides);
+      setReviewDirty(false);
+      if (!silent) toast("💾 审校修改已保存并同步刷新本地 TXT/SRT！");
+      return true;
+    } catch (e) {
+      toast(`保存审校失败: ${e.message}`, 4000);
+      return false;
+    }
   }
 
   function renderReviewWorkspace() {
@@ -444,7 +521,12 @@
       .map((it) => `<button class="file-tab ${it.file_key === item.file_key ? "active" : ""}" data-key="${escapeHtml(it.file_key)}">${escapeHtml(it.title)}</button>`)
       .join("");
     tabs.querySelectorAll(".file-tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
+        if (btn.dataset.key === state.reviewFileKey) return;
+        if (state.reviewDirty) {
+          const saved = await saveCurrentReview(true);
+          if (!saved) return;
+        }
         state.reviewFileKey = btn.dataset.key;
         syncActiveReviewItemState();
         renderReviewWorkspace();
@@ -484,6 +566,7 @@
           const v = inp.value.trim();
           if (v) state.reviewSpeakerMap[raw] = v;
           else delete state.reviewSpeakerMap[raw];
+          setReviewDirty(true);
           renderSegmentsList();
         });
       });
@@ -533,6 +616,7 @@
     box.querySelectorAll(".seg-text").forEach((el) => {
       el.addEventListener("input", () => {
         state.reviewTextOverrides[el.dataset.idx] = el.textContent || "";
+        setReviewDirty(true);
       });
     });
   }
@@ -633,6 +717,7 @@
   }
 
   async function submitJob(forceParallel = false) {
+    if (state.submittingJob) return;
     if (!state.pickedFiles.length) {
       toast("请先选择至少一个音视频文件或 .zip 压缩包。");
       return;
@@ -661,6 +746,13 @@
       force_parallel: forceParallel,
     };
 
+    state.submittingJob = true;
+    const startBtn = $("btnStartJob");
+    const origLabel = startBtn ? startBtn.textContent : "";
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.textContent = "⏳ 正在提交任务...";
+    }
     try {
       const res = await api("/api/a2t/jobs", {
         method: "POST",
@@ -676,12 +768,17 @@
       toast("🚀 转写任务已启动！");
     } catch (e) {
       if (e.status === 409 && !forceParallel && !String(e.message).includes("占用账号")) {
-        state.pendingJobPayload = payload;
         $("conflictMsgText").textContent = e.message;
         $("modalConflict").classList.remove("hidden");
         $("btnConflictCancel").focus();
       } else {
         toast(e.message, 4500);
+      }
+    } finally {
+      state.submittingJob = false;
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.textContent = origLabel || "🚀 开始云端转写";
       }
     }
   }
@@ -696,6 +793,7 @@
     $("tabModePro").addEventListener("click", () => { state.formDirty = true; applyModeUI("pro", true); });
     $("selFreeStrategy").addEventListener("change", () => {
       saveConfigPatch({ free_hardware_strategy: $("selFreeStrategy").value });
+      syncPresetHighlight();
       updateRoutePreview();
     });
     $("selProGpu").addEventListener("change", () => {
@@ -704,7 +802,10 @@
     });
     $("chkProAutoStop").addEventListener("change", () => saveConfigPatch({ pro_auto_stop: $("chkProAutoStop").checked }));
     $("chkKeepFreeWarm").addEventListener("change", () => saveConfigPatch({ keep_free_warm: $("chkKeepFreeWarm").checked }));
-    $("chkUseSpk").addEventListener("change", () => saveConfigPatch({ use_spk: $("chkUseSpk").checked }));
+    $("chkUseSpk").addEventListener("change", () => {
+      saveConfigPatch({ use_spk: $("chkUseSpk").checked });
+      syncPresetHighlight();
+    });
     $("chkWaitGpuEnabled").addEventListener("change", () => saveConfigPatch({ wait_gpu_enabled: $("chkWaitGpuEnabled").checked }));
     $("inpWaitGpuMaxMin").addEventListener("change", () => {
       const v = Math.max(1, Math.min(120, Number($("inpWaitGpuMaxMin").value || 30)));
@@ -812,25 +913,21 @@
     // 3 scenario presets ("傻瓜最优预设")
     function applyScenarioPreset(presetKey) {
       state.formDirty = true;
-      document.querySelectorAll("#presetGrid .preset-card").forEach((c) => {
-        c.classList.toggle("active", c.dataset.preset === presetKey);
-      });
       if (presetKey === "meeting") {
         $("chkUseSpk").checked = true;
         $("selFreeStrategy").value = "auto";
-        applyModeUI("free", true);
+        applyModeUI("free", false);
         saveConfigPatch({ use_spk: true, free_hardware_strategy: "auto", preferred_mode: "free" });
       } else if (presetKey === "solo") {
         $("chkUseSpk").checked = false;
         $("selFreeStrategy").value = "auto";
-        applyModeUI("free", true);
+        applyModeUI("free", false);
         saveConfigPatch({ use_spk: false, free_hardware_strategy: "auto", preferred_mode: "free" });
       } else if (presetKey === "cpu_only") {
         $("selFreeStrategy").value = "cpu";
-        applyModeUI("free", true);
+        applyModeUI("free", false);
         saveConfigPatch({ free_hardware_strategy: "cpu", preferred_mode: "free" });
       }
-      updateRoutePreview();
     }
     document.querySelectorAll("#presetGrid .preset-card").forEach((card) => {
       card.addEventListener("click", () => applyScenarioPreset(card.dataset.preset));
@@ -896,29 +993,16 @@
     });
     $("inpSearchTranscript").addEventListener("input", renderSegmentsList);
 
-    $("btnSaveReview").addEventListener("click", async () => {
-      const item = currentReviewItem();
-      if (!item || !state.activeJobId) return;
-      try {
-        await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/review`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            file_key: item.file_key,
-            speaker_map: state.reviewSpeakerMap,
-            text_overrides: state.reviewTextOverrides,
-          }),
-        });
-        item.speaker_map = Object.assign({}, state.reviewSpeakerMap);
-        item.text_overrides = Object.assign({}, state.reviewTextOverrides);
-        toast("💾 审校修改已保存并同步刷新本地 TXT/SRT！");
-      } catch (e) { toast(e.message); }
-    });
+    $("btnSaveReview").addEventListener("click", () => saveCurrentReview(false));
 
     document.querySelectorAll(".btn-export").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const item = currentReviewItem();
         if (!item || !state.activeJobId) return;
+        if (state.reviewDirty) {
+          const saved = await saveCurrentReview(true);
+          if (!saved) return;
+        }
         const url = `/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/export?file_key=${encodeURIComponent(item.file_key)}&fmt=${encodeURIComponent(btn.dataset.fmt)}`;
         window.open(url, "_blank");
       });
@@ -953,10 +1037,11 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ account_hint: $("inpAccountHint").value.trim(), open_browser: true }),
         });
-        state.loginFlowId = res.flow_id || "";
-        if (res.auth_url) {
-          $("oauthUrlAnchor").href = res.auth_url;
-          $("oauthUrlAnchor").textContent = res.auth_url;
+        const data = (res && res.data) || res || {};
+        state.loginFlowId = data.flow_id || "";
+        if (data.auth_url) {
+          $("oauthUrlAnchor").href = data.auth_url;
+          $("oauthUrlAnchor").textContent = data.auth_url;
           $("oauthLinkBox").classList.remove("hidden");
         }
         $("oauthStatusMsg").textContent = "请在浏览器中完成授权，然后粘贴 Authorization Code 点击「完成绑定」。";
@@ -984,7 +1069,6 @@
 
     // Conflict guard modal
     $("btnConflictCancel").addEventListener("click", () => {
-      state.pendingJobPayload = null;
       $("modalConflict").classList.add("hidden");
     });
     $("btnConflictProceed").addEventListener("click", () => {

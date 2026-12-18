@@ -787,6 +787,298 @@ class TestEndToEndAPI(unittest.TestCase):
         self.assertIn("if (!force && state.formDirty) return;", app_js)
         self.assertNotIn("savePreferences(", app_js)
 
+    def test_v112_stop_all_runtimes_and_oauth_login_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+
+            class OAuthAdapter(FakeColabAdapter):
+                def login_start(self, account_hint=None, label=None):
+                    return {"flow_id": "flow_abc123", "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?mock=1"}
+
+            adapter = OAuthAdapter(
+                accounts=[
+                    {"account": "free_1", "tier": "free", "ccu_balance": 0.0},
+                    {"account": "pro_1", "tier": "pro", "ccu_balance": 30.0},
+                ]
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+
+            # 1. /api/runtimes/stop-all must exist (no 404) and stop all accounts
+            r_stop = client.post("/api/runtimes/stop-all")
+            self.assertEqual(r_stop.status_code, 200)
+            body = r_stop.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["stopped_accounts"], ["free_1", "pro_1"])
+
+            # 2. /api/accounts/login/start returns wrapped data and app.js unwraps res.data
+            r_login = client.post("/api/accounts/login/start", json={"account_hint": "free_2"})
+            self.assertEqual(r_login.status_code, 200)
+            self.assertEqual(r_login.json()["data"]["flow_id"], "flow_abc123")
+            app_js = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
+            self.assertIn("const data = (res && res.data) || res || {};", app_js)
+            self.assertIn("state.loginFlowId = data.flow_id", app_js)
+
+    def test_v112_adopt_runtime_preserves_adopted_session_name_and_hardware(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            demo_audio = tdir / "demo.wav"
+            demo_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            used_sessions: list[str] = []
+
+            class RealSchemaAdoptAdapter(FakeColabAdapter):
+                def probe_account_eligibility(self, account: str, gpu: str = "T4"):
+                    return {"ok": True, "gpu_eligible": True, "assignments_count": 1}
+
+                def adopt_runtime(self, *, account: str, session_name: str, gpu: str = "T4"):
+                    # Match real bridge_worker_cli.py schema: returns existing session_name + "hardware" key
+                    return {
+                        "ok": True,
+                        "adopted": True,
+                        "account": account,
+                        "session_name": "asr-existing-99",
+                        "hardware": "T4",
+                    }
+
+                def upload_file(self, *, account: str, session_name: str, local_path: str, remote_path: str):
+                    used_sessions.append(session_name)
+                    return super().upload_file(account=account, session_name=session_name, local_path=local_path, remote_path=remote_path)
+
+                def exec_code(self, *, account: str, session_name: str, code: str, timeout_sec: float = 120.0, auto_create: bool = True):
+                    used_sessions.append(session_name)
+                    return super().exec_code(account=account, session_name=session_name, code=code, timeout_sec=timeout_sec, auto_create=auto_create)
+
+            adapter = RealSchemaAdoptAdapter(accounts=[{"account": "free_1", "tier": "free", "ccu_balance": 0.0}])
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 1200.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    self.assertEqual(jr["status"], "completed")
+                    break
+                time.sleep(0.05)
+            self.assertTrue(used_sessions)
+            self.assertTrue(all(s == "asr-existing-99" for s in used_sessions))
+
+    def test_v112_mcp_download_error_raises_mcp_error_not_name_error(self) -> None:
+        from unittest.mock import patch
+        import urllib.error
+        from src.core.colab_mcp_client import ColabMCPError, OfficialColabMCPClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "out.bin"
+            client = OfficialColabMCPClient(token_provider=lambda: "tok")
+
+            class _FailOpener:
+                def open(self, req, timeout=None):
+                    raise urllib.error.URLError("simulated network failure")
+
+            with patch.object(client, "_build_opener", return_value=_FailOpener()):
+                with self.assertRaises(ColabMCPError):
+                    client.download_file({"url": "https://example.invalid", "token": "t"}, "remote.bin", dst)
+            self.assertFalse(dst.exists())
+            self.assertEqual(list(Path(tmp).glob("*.part")), [])
+
+    def test_v112_detect_colab_cli_info_via_resolve_runtime_paths(self) -> None:
+        from unittest.mock import patch
+        from src.modules.a2t.router import _detect_colab_cli_info
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "colab-bridge"
+            dist = bdir / ".venv" / "Lib" / "site-packages" / "google_colab_cli-0.7.9.dist-info"
+            dist.mkdir(parents=True)
+
+            class _PathAdapter:
+                def resolve_runtime_paths(self):
+                    return {"ok": True, "home_dir": bdir}
+
+            with patch("importlib.metadata.version", side_effect=Exception("not in local venv")):
+                info = _detect_colab_cli_info(_PathAdapter())
+            self.assertEqual(info["colab_cli_version"], "0.7.9")
+            self.assertTrue(info["colab_cli_outdated"])
+
+    def test_v112_atomic_conflict_guard_and_delete_job_cleans_uploads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            uploads_dir = tdir / "uploads"
+            batch_dir = uploads_dir / "batch01"
+            batch_dir.mkdir(parents=True)
+            uploaded_audio = batch_dir / "up.wav"
+            uploaded_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            external_audio = tdir / "orig.wav"
+            external_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            adapter = FakeColabAdapter(
+                accounts=[{"account": "free_1", "tier": "free", "ccu_balance": 0.0}],
+                fail_t4_with_503=True,
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "uploads_dir": str(uploads_dir),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+
+            # Job 1 enters waiting_gpu on free_1
+            r1 = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [
+                        {"path": str(uploaded_audio), "name": "up.wav", "duration_sec": 1200.0, "size_mb": 0.01},
+                        {"path": str(external_audio), "name": "orig.wav", "duration_sec": 10.0, "size_mb": 0.01},
+                    ],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                    "wait_gpu_enabled": True,
+                    "wait_gpu_interval_sec": 30.0,
+                    "wait_gpu_max_minutes": 10.0,
+                },
+            )
+            self.assertEqual(r1.status_code, 200)
+            jid1 = r1.json()["job"]["job_id"]
+
+            # Atomic conflict guard rejects overlapping account with HTTP 409
+            r2 = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(external_audio), "name": "orig.wav", "duration_sec": 10.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "cpu",
+                    "selected_accounts": ["free_1"],
+                },
+            )
+            self.assertEqual(r2.status_code, 409)
+
+            # Cancel & delete job 1 -> cleans uploads copy and event dicts, preserves external_audio
+            self.assertEqual(client.post(f"/api/a2t/jobs/{jid1}/cancel").status_code, 200)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if client.get(f"/api/a2t/jobs/{jid1}").json()["job"]["status"] == "cancelled":
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(client.delete(f"/api/a2t/jobs/{jid1}").status_code, 200)
+            self.assertFalse(uploaded_audio.exists())
+            self.assertTrue(external_audio.exists())
+            jm = app.state.job_mgr
+            self.assertNotIn(jid1, jm._fallback_cpu_events)
+            self.assertNotIn(jid1, jm._retry_now_events)
+            self.assertNotIn(jid1, jm._threads)
+
+    def test_v112_parallel_shards_partial_success_preserves_completed_results(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            a1 = tdir / "a1.wav"
+            a2 = tdir / "a2.wav"
+            a1.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            a2.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            class PartialFailAdapter(FakeColabAdapter):
+                def create_runtime(self, *, account: str, session_name: str, gpu: Optional[str] = None, high_mem: bool = False, fallback_gpus=None):
+                    if session_name.endswith("-2"):
+                        raise RuntimeError("HTTP 401 unauthorized simulated shard 2 failure")
+                    return super().create_runtime(account=account, session_name=session_name, gpu=gpu, high_mem=high_mem, fallback_gpus=fallback_gpus)
+
+            adapter = PartialFailAdapter(
+                accounts=[
+                    {"account": "free_1", "tier": "free", "ccu_balance": 0.0},
+                    {"account": "free_2", "tier": "free", "ccu_balance": 0.0},
+                ]
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [
+                        {"path": str(a1), "name": "a1.wav", "duration_sec": 60.0, "size_mb": 0.01},
+                        {"path": str(a2), "name": "a2.wav", "duration_sec": 60.0, "size_mb": 0.01},
+                    ],
+                    "mode": "free",
+                    "free_strategy": "cpu",
+                    "selected_accounts": ["free_1", "free_2"],
+                    "parallel_accounts": True,
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 10.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "completed")
+            self.assertGreaterEqual(len(final_job.get("results") or []), 1)
+            self.assertIn("分片", str(final_job.get("error") or ""))
+            res_payload = client.get(f"/api/a2t/jobs/{jid}/result").json()
+            self.assertGreaterEqual(len(res_payload.get("items") or []), 1)
+
+    def test_v112_frontend_review_save_button_and_hygiene(self) -> None:
+        html = (SRC_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        # #btnSaveReview must be outside #speakerRenameBar so solo/no-speaker mode can still save
+        spk_bar_idx = html.index('id="speakerRenameBar"')
+        save_btn_idx = html.index('id="btnSaveReview"')
+        self.assertLess(save_btn_idx, spk_bar_idx)
+        self.assertIn("reviewDirty: false", app_js)
+        self.assertIn("submittingJob: false", app_js)
+        self.assertIn("syncPresetHighlight", app_js)
+        self.assertNotIn("pendingJobPayload", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

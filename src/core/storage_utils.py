@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -88,8 +89,47 @@ def safe_read_json(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-def find_ffmpeg_binaries() -> Dict[str, Any]:
-    """Locate ffmpeg and ffprobe across env vars, PATH, and standard Windows install dirs."""
+_FFMPEG_CACHE_LOCK = threading.Lock()
+_FFMPEG_CACHE_TTL_SEC = 60.0
+_FFMPEG_CACHE_DATA: Optional[Dict[str, Any]] = None
+_FFMPEG_CACHE_TS: float = 0.0
+
+
+def _search_exe_bounded(root: Path, exe_name: str, max_depth: int = 3) -> str:
+    direct = root / exe_name
+    if direct.is_file():
+        return str(direct.resolve())
+    if max_depth <= 0:
+        return ""
+    queue_dirs: list[tuple[Path, int]] = [(root, 0)]
+    while queue_dirs:
+        cur, depth = queue_dirs.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False) and entry.name.lower() == exe_name.lower():
+                            return str(Path(entry.path).resolve())
+                        if entry.is_dir(follow_symlinks=False):
+                            queue_dirs.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return ""
+
+
+def find_ffmpeg_binaries(*, force_refresh: bool = False) -> Dict[str, Any]:
+    """Locate ffmpeg and ffprobe across env vars, PATH, and standard Windows install dirs (TTL cached)."""
+    global _FFMPEG_CACHE_DATA, _FFMPEG_CACHE_TS
+    now = time.monotonic()
+    if not force_refresh:
+        with _FFMPEG_CACHE_LOCK:
+            if _FFMPEG_CACHE_DATA is not None and (now - _FFMPEG_CACHE_TS) < _FFMPEG_CACHE_TTL_SEC:
+                return dict(_FFMPEG_CACHE_DATA)
+
     env_ff = (os.environ.get("FFMPEG_BIN") or "").strip()
     env_fp = (os.environ.get("FFPROBE_BIN") or "").strip()
 
@@ -97,38 +137,35 @@ def find_ffmpeg_binaries() -> Dict[str, Any]:
     fp_path = str(Path(env_fp).resolve()) if env_fp and Path(env_fp).is_file() else shutil.which("ffprobe")
 
     if not ff_path or not fp_path:
-        roots = [
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages",
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links",
-            Path(r"C:\Program Files"),
-            Path(r"C:\ffmpeg\bin"),
-            Path(r"C:\tools\ffmpeg\bin"),
+        # Bounded depth search: never recursively scan the entire C:\Program Files tree
+        roots: list[tuple[Path, int]] = [
+            (Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links", 1),
+            (Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages", 4),
+            (Path(r"C:\Program Files\ffmpeg"), 2),
+            (Path(r"C:\ffmpeg\bin"), 1),
+            (Path(r"C:\tools\ffmpeg\bin"), 1),
         ]
-        for root in roots:
+        for root, depth in roots:
             if not str(root) or not root.exists():
                 continue
             if not ff_path:
-                direct = root / "ffmpeg.exe"
-                if direct.is_file():
-                    ff_path = str(direct.resolve())
-                else:
-                    found = next(root.glob("**/ffmpeg.exe"), None)
-                    if found and found.is_file():
-                        ff_path = str(found.resolve())
+                found = _search_exe_bounded(root, "ffmpeg.exe", max_depth=depth)
+                if found:
+                    ff_path = found
             if not fp_path:
-                direct_p = root / "ffprobe.exe"
-                if direct_p.is_file():
-                    fp_path = str(direct_p.resolve())
-                else:
-                    found_p = next(root.glob("**/ffprobe.exe"), None)
-                    if found_p and found_p.is_file():
-                        fp_path = str(found_p.resolve())
+                found_p = _search_exe_bounded(root, "ffprobe.exe", max_depth=depth)
+                if found_p:
+                    fp_path = found_p
             if ff_path and fp_path:
                 break
 
     ok = bool(ff_path and Path(ff_path).is_file() and fp_path and Path(fp_path).is_file())
-    return {
+    result = {
         "ok": ok,
         "ffmpeg": ff_path or "",
         "ffprobe": fp_path or "",
     }
+    with _FFMPEG_CACHE_LOCK:
+        _FFMPEG_CACHE_DATA = dict(result)
+        _FFMPEG_CACHE_TS = time.monotonic()
+    return result
