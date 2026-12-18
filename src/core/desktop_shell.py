@@ -578,7 +578,7 @@ def run_tray_main_loop(
     job_mgr: Any,
     cleanup_fn: Callable[[], None],
     log_fn: Callable[[str], None],
-    on_release_all: Optional[Callable[[], None]] = None,
+    on_release_gpu: Optional[Callable[[], None]] = None,
 ) -> None:
     try:
         import pystray
@@ -606,28 +606,29 @@ def run_tray_main_loop(
                 subprocess.Popen(["explorer.exe", str(job_mgr.jobs_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         def on_release(_icon, _item):
-            if callable(on_release_all):
-                log_fn("托盘触发：释放全部云端运行时...")
-                threading.Thread(target=on_release_all, daemon=True).start()
+            if callable(on_release_gpu):
+                log_fn("托盘请求：释放全部云端 GPU 算力...")
+                threading.Thread(target=on_release_gpu, daemon=True).start()
 
         def on_exit(icon, _item):
-            log_fn("托盘触发：释放算力并退出程序...")
+            log_fn("托盘请求：安全退出并释放云端算力...")
             stop_event.set()
-            if callable(on_release_all):
-                with contextlib.suppress(Exception):
-                    on_release_all()
-            job_mgr.shutdown()
-            cleanup_fn()
+            with contextlib.suppress(Exception):
+                job_mgr.shutdown()
+            with contextlib.suppress(Exception):
+                cleanup_fn()
             with contextlib.suppress(Exception):
                 icon.stop()
             os._exit(0)
 
-        menu = pystray.Menu(
+        items = [
             pystray.MenuItem(f"打开 {shell_cfg.app_title}", on_open, default=True),
             pystray.MenuItem("打开输出目录", on_open_jobs),
-            pystray.MenuItem("释放全部云端运行时", on_release),
-            pystray.MenuItem("退出程序（释放算力）", on_exit),
-        )
+        ]
+        if callable(on_release_gpu):
+            items.append(pystray.MenuItem("释放云端 GPU（停止全部算力）", on_release))
+        items.append(pystray.MenuItem("退出程序（释放算力）", on_exit))
+        menu = pystray.Menu(*items)
         tooltip = shell_cfg.tray_tooltip or f"{shell_cfg.app_title} ({shell_cfg.app_subtitle})"
         icon = pystray.Icon(shell_cfg.tray_icon_name, img, tooltip, menu)
 
@@ -653,6 +654,7 @@ def run_desktop_main(
     config_file: Path,
     default_config: Dict[str, Any],
     app_factory: Callable[[Dict[str, Any], Dict[str, Any], Callable[[str], None]], FastAPI],
+    on_release_gpu: Optional[Callable[[FastAPI], None]] = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=shell_cfg.app_title)
     parser.add_argument("--port", type=int, default=0, help="Override listen port")
@@ -707,18 +709,6 @@ def run_desktop_main(
     app = app_factory(cfg, runtime_state, log_line)
     log_line(f"{shell_cfg.app_title} 启动 (PID={os.getpid()}, URL={app_url})")
 
-    def _release_all_runtimes() -> None:
-        adapter_obj = getattr(app.state, "adapter", None)
-        if adapter_obj is None:
-            return
-        with contextlib.suppress(Exception):
-            data = adapter_obj.list_accounts(refresh_usage=False)
-            for acc in (data.get("accounts") or []):
-                name = str(acc.get("account") or "").strip()
-                if name:
-                    with contextlib.suppress(Exception):
-                        adapter_obj.stop_runtime(account=name, stop_all_for_account=True)
-
     def _serve_uvicorn() -> None:
         uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
         uvicorn.Server(uv_cfg).run()
@@ -732,6 +722,7 @@ def run_desktop_main(
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
+    tray_release_cb = (lambda: on_release_gpu(app)) if callable(on_release_gpu) else None
     try:
         if args.no_tray:
             while not stop_event.is_set():
@@ -745,7 +736,7 @@ def run_desktop_main(
                 job_mgr=app.state.job_mgr,
                 cleanup_fn=cleanup_runtime_files,
                 log_fn=log_line,
-                on_release_all=_release_all_runtimes,
+                on_release_gpu=tray_release_cb,
             )
     except KeyboardInterrupt:
         pass

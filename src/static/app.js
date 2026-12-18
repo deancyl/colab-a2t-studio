@@ -25,6 +25,7 @@
     renderedLogCount: 0,
     loginFlowId: "",
     pendingJobPayload: null,
+    formDirty: false,
     toastTimer: null,
   };
 
@@ -112,10 +113,10 @@
       return;
     }
 
-    // Ensure at least one eligible account is checked if current selection has none in this tier
+    // Ensure at least one eligible account is checked if current selection has none in this tier (only when form is clean)
     const validNames = new Set(filtered.map((a) => a.account));
     const currentInTier = [...state.selectedAccounts].filter((n) => validNames.has(n));
-    if (!currentInTier.length) {
+    if (!currentInTier.length && !state.formDirty) {
       state.selectedAccounts.add(filtered[0].account);
     }
 
@@ -591,9 +592,11 @@
     } catch (_) {}
   }
 
-  async function loadConfig() {
+  async function loadConfig(force = false) {
+    if (!force && state.formDirty) return;
     try {
       const res = await api("/api/config");
+      if (!force && state.formDirty) return;
       const c = res.config || {};
       state.config = c;
       if (c.free_hardware_strategy) $("selFreeStrategy").value = c.free_hardware_strategy;
@@ -666,6 +669,7 @@
       });
       state.activeJobId = res.job.job_id;
       state.activeJob = res.job;
+      state.formDirty = false;
       switchView("monitor");
       renderActiveJobMonitor();
       await pollJobs();
@@ -683,8 +687,13 @@
   }
 
   function bindEvents() {
-    $("tabModeFree").addEventListener("click", () => applyModeUI("free", true));
-    $("tabModePro").addEventListener("click", () => applyModeUI("pro", true));
+    // Dirty-form guard: mark form dirty on any user edit in sidebar so background polling never overwrites it
+    const sidebarEl = document.querySelector(".sidebar");
+    sidebarEl?.addEventListener("input", () => { state.formDirty = true; });
+    sidebarEl?.addEventListener("change", () => { state.formDirty = true; });
+
+    $("tabModeFree").addEventListener("click", () => { state.formDirty = true; applyModeUI("free", true); });
+    $("tabModePro").addEventListener("click", () => { state.formDirty = true; applyModeUI("pro", true); });
     $("selFreeStrategy").addEventListener("change", () => {
       saveConfigPatch({ free_hardware_strategy: $("selFreeStrategy").value });
       updateRoutePreview();
@@ -802,6 +811,7 @@
 
     // 3 scenario presets ("傻瓜最优预设")
     function applyScenarioPreset(presetKey) {
+      state.formDirty = true;
       document.querySelectorAll("#presetGrid .preset-card").forEach((c) => {
         c.classList.toggle("active", c.dataset.preset === presetKey);
       });
@@ -809,16 +819,16 @@
         $("chkUseSpk").checked = true;
         $("selFreeStrategy").value = "auto";
         applyModeUI("free", true);
-        savePreferences({ use_spk: true, free_hardware_strategy: "auto", preferred_mode: "free" });
+        saveConfigPatch({ use_spk: true, free_hardware_strategy: "auto", preferred_mode: "free" });
       } else if (presetKey === "solo") {
         $("chkUseSpk").checked = false;
         $("selFreeStrategy").value = "auto";
         applyModeUI("free", true);
-        savePreferences({ use_spk: false, free_hardware_strategy: "auto", preferred_mode: "free" });
+        saveConfigPatch({ use_spk: false, free_hardware_strategy: "auto", preferred_mode: "free" });
       } else if (presetKey === "cpu_only") {
         $("selFreeStrategy").value = "cpu";
         applyModeUI("free", true);
-        savePreferences({ free_hardware_strategy: "cpu", preferred_mode: "free" });
+        saveConfigPatch({ free_hardware_strategy: "cpu", preferred_mode: "free" });
       }
       updateRoutePreview();
     }
@@ -989,7 +999,7 @@
 
   async function init() {
     bindEvents();
-    await loadConfig();
+    await loadConfig(true);
     await Promise.all([refreshHealthAndHotwords(), refreshAccounts(false), pollJobs()]);
     setInterval(pollJobs, 3000);
   }

@@ -177,6 +177,24 @@ def _install_crash_hook() -> None:
     sys.excepthook = _excepthook
 
 
+def _release_all_gpu(app) -> None:
+    """Release all active Colab runtimes across bound accounts (tray callback)."""
+    adapter = getattr(app.state, "adapter", None)
+    if adapter is None:
+        return
+    try:
+        data = adapter.list_accounts(refresh_usage=False)
+        for acc in (data.get("accounts") or []):
+            name = str(acc.get("account") or "").strip()
+            if name:
+                try:
+                    adapter.stop_runtime(account=name, stop_all_for_account=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ensure_valid_stdio()
     _install_crash_hook()
@@ -193,6 +211,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             runtime_state_override=rt_state,
             log_fn=log_fn,
         ),
+        on_release_gpu=_release_all_gpu,
     )
 
 

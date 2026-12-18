@@ -744,6 +744,49 @@ class TestEndToEndAPI(unittest.TestCase):
             self.assertEqual(adopted_calls, ["free_1:T4"])
             self.assertEqual(adapter2.created_runtimes, [])
 
+    def test_tray_on_release_gpu_callback_and_frontend_form_dirty_guard(self) -> None:
+        import inspect
+        import main as main_mod
+        from src.core.desktop_shell import run_desktop_main, run_tray_main_loop
+
+        # 1. Verify on_release_gpu signature and tray menu label alignment with colab-studio-core
+        self.assertIn("on_release_gpu", inspect.signature(run_tray_main_loop).parameters)
+        self.assertIn("on_release_gpu", inspect.signature(run_desktop_main).parameters)
+        shell_src = (SRC_DIR / "core" / "desktop_shell.py").read_text(encoding="utf-8")
+        self.assertIn("释放云端 GPU（停止全部算力）", shell_src)
+        main_src = (SRC_DIR / "main.py").read_text(encoding="utf-8")
+        self.assertIn("on_release_gpu=_release_all_gpu", main_src)
+
+        # Verify _release_all_gpu stops runtimes across all bound accounts
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            adapter = FakeColabAdapter(
+                accounts=[
+                    {"account": "free_1", "tier": "free", "ccu_balance": 0.0},
+                    {"account": "pro_1", "tier": "pro", "ccu_balance": 20.0},
+                ]
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                },
+                adapter_override=adapter,
+            )
+            main_mod._release_all_gpu(app)
+            stopped_accs = sorted(x["account"] for x in adapter.stopped_runtimes)
+            self.assertEqual(stopped_accs, ["free_1", "pro_1"])
+
+        # 2. Verify frontend formDirty guard in src/static/app.js
+        app_js = (SRC_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("formDirty: false", app_js)
+        self.assertIn('document.querySelector(".sidebar")', app_js)
+        self.assertIn("if (!force && state.formDirty) return;", app_js)
+        self.assertNotIn("savePreferences(", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()
