@@ -47,15 +47,55 @@ class AppShellConfig:
     local_override_keys: Tuple[str, ...] = field(default_factory=lambda: ("pro_auto_stop", "preferred_mode"))
 
 
+_BUILD_WATCH_EXTS = frozenset({".py", ".html", ".js", ".css"})
+
+
 def compute_disk_build_id(src_dir: Path) -> str:
     h = hashlib.sha256()
-    for p in sorted(Path(src_dir).rglob("*.py")):
-        try:
-            st = p.stat()
-            h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
-        except OSError:
-            continue
+    root = Path(src_dir)
+    if root.exists():
+        for p in sorted(root.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in _BUILD_WATCH_EXTS:
+                continue
+            if "__pycache__" in p.parts:
+                continue
+            try:
+                st = p.stat()
+                rel = p.relative_to(root).as_posix()
+                h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+            except OSError:
+                continue
     return h.hexdigest()[:12]
+
+
+def ensure_valid_stdio() -> None:
+    """Ensure sys.stdout/sys.stderr are valid writable streams under pythonw.exe."""
+    if sys.stdout is None or sys.stderr is None:
+        null_fp = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = null_fp
+        if sys.stderr is None:
+            sys.stderr = null_fp
+
+
+def append_bounded_log(log_path: Path, msg: str, *, max_bytes: int = 2 * 1024 * 1024) -> None:
+    """Append a timestamped log line while bounding disk usage cleanly."""
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+        if max_bytes > 0 and log_path.stat().st_size > max_bytes:
+            keep = max(512, int(max_bytes * 0.7))
+            data = log_path.read_bytes()[-keep:]
+            nl = data.find(b"\n")
+            if nl != -1 and nl + 1 < len(data):
+                data = data[nl + 1 :]
+            tmp = log_path.with_suffix(log_path.suffix + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, log_path)
+    except OSError:
+        pass
 
 
 def _is_runtime_token_expired(rt: Dict[str, Any], grace_sec: float = 60.0) -> bool:
@@ -139,6 +179,7 @@ def create_shell_app(
     @api.get("/api/health")
     def api_health():
         disk_id = compute_disk_build_id(src_dir)
+        stale = bool(disk_id != startup_build_id)
         return {
             "ok": True,
             "app": shell_cfg.app_id,
@@ -147,7 +188,9 @@ def create_shell_app(
             "port": runtime_state.get("port", shell_cfg.default_port),
             "build_id": startup_build_id,
             "disk_build_id": disk_id,
-            "needs_restart": bool(disk_id != startup_build_id),
+            "buildStale": stale,
+            "build_stale": stale,
+            "needs_restart": stale,
             "ffmpeg": find_ffmpeg_binaries(),
             "bridge": adapter.health_check(),
             "mcp": adapter.get_mcp_status_summary() if hasattr(adapter, "get_mcp_status_summary") else {},
@@ -254,6 +297,17 @@ def create_shell_app(
                 account=payload.get("account") or None,
                 label=payload.get("label") or None,
             )
+            return {"ok": True, "data": res}
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/accounts/remove")
+    def api_remove_account(payload: Dict[str, Any]):
+        account = str((payload or {}).get("account") or "").strip()
+        if not account:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            res = adapter.remove_account(account)
             return {"ok": True, "data": res}
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -491,7 +545,10 @@ def find_available_port(start_port: int = 18785, max_tries: int = 25) -> int:
     for offset in range(max_tries):
         port = start_port + offset
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("127.0.0.1", port))
                 return port
@@ -521,16 +578,20 @@ def run_tray_main_loop(
     job_mgr: Any,
     cleanup_fn: Callable[[], None],
     log_fn: Callable[[str], None],
+    on_release_all: Optional[Callable[[], None]] = None,
 ) -> None:
     try:
         import pystray
         from PIL import Image, ImageDraw
 
+        # Draw A2T microphone + soundwave tray icon
         img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
         draw = ImageDraw.Draw(img)
         draw.rounded_rectangle((6, 6, 58, 58), radius=14, fill=(14, 165, 233, 255))
-        draw.polygon([(21, 18), (45, 32), (21, 46)], fill=(255, 255, 255, 255))
-        draw.rectangle((45, 18, 50, 46), fill=(186, 230, 253, 255))
+        draw.rounded_rectangle((24, 15, 40, 36), radius=8, fill=(255, 255, 255, 255))
+        draw.arc((18, 22, 46, 44), start=0, end=180, fill=(224, 242, 254, 255), width=3)
+        draw.line((32, 44, 32, 51), fill=(255, 255, 255, 255), width=3)
+        draw.line((24, 51, 40, 51), fill=(255, 255, 255, 255), width=3)
 
         def on_open(_icon, _item):
             threading.Thread(
@@ -544,17 +605,28 @@ def run_tray_main_loop(
             if os.name == "nt":
                 subprocess.Popen(["explorer.exe", str(job_mgr.jobs_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        def on_release(_icon, _item):
+            if callable(on_release_all):
+                log_fn("托盘触发：释放全部云端运行时...")
+                threading.Thread(target=on_release_all, daemon=True).start()
+
         def on_exit(icon, _item):
+            log_fn("托盘触发：释放算力并退出程序...")
             stop_event.set()
+            if callable(on_release_all):
+                with contextlib.suppress(Exception):
+                    on_release_all()
             job_mgr.shutdown()
             cleanup_fn()
-            icon.stop()
+            with contextlib.suppress(Exception):
+                icon.stop()
             os._exit(0)
 
         menu = pystray.Menu(
             pystray.MenuItem(f"打开 {shell_cfg.app_title}", on_open, default=True),
             pystray.MenuItem("打开输出目录", on_open_jobs),
-            pystray.MenuItem("退出程序", on_exit),
+            pystray.MenuItem("释放全部云端运行时", on_release),
+            pystray.MenuItem("退出程序（释放算力）", on_exit),
         )
         tooltip = shell_cfg.tray_tooltip or f"{shell_cfg.app_title} ({shell_cfg.app_subtitle})"
         icon = pystray.Icon(shell_cfg.tray_icon_name, img, tooltip, menu)
@@ -588,12 +660,10 @@ def run_desktop_main(
     parser.add_argument("--no-tray", action="store_true", help="Disable system tray loop")
     args = parser.parse_args(argv)
 
+    ensure_valid_stdio()
+
     def log_line(msg: str) -> None:
-        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
-        with contextlib.suppress(Exception):
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            with open(logs_dir / "app.log", "a", encoding="utf-8") as fh:
-                fh.write(line)
+        append_bounded_log(logs_dir / "app.log", msg)
         with contextlib.suppress(Exception):
             print(msg, flush=True)
 
@@ -604,7 +674,8 @@ def run_desktop_main(
         "mutex_handle": None,
     }
 
-    if not args.no_browser and not acquire_single_instance_mutex(shell_cfg.mutex_name, runtime_state):
+    owns_pid_files = not args.no_browser
+    if owns_pid_files and not acquire_single_instance_mutex(shell_cfg.mutex_name, runtime_state):
         wake_existing_instance(shell_cfg, data_dir, log_line)
         return 0
 
@@ -618,22 +689,41 @@ def run_desktop_main(
 
     pid_file = data_dir / "app.pid"
     port_file = data_dir / "active_port.txt"
-    pid_file.write_text(str(os.getpid()), encoding="utf-8")
-    port_file.write_text(str(port), encoding="utf-8")
+    if owns_pid_files:
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        port_file.write_text(str(port), encoding="utf-8")
 
     def cleanup_runtime_files() -> None:
-        for p in (pid_file, port_file):
-            with contextlib.suppress(OSError):
-                if p.is_file():
-                    p.unlink()
+        if owns_pid_files:
+            for p in (pid_file, port_file):
+                with contextlib.suppress(OSError):
+                    if p.is_file():
+                        p.unlink()
+        adapter_obj = getattr(app.state, "adapter", None)
+        if adapter_obj is not None and hasattr(adapter_obj, "close"):
+            with contextlib.suppress(Exception):
+                adapter_obj.close()
 
     app = app_factory(cfg, runtime_state, log_line)
     log_line(f"{shell_cfg.app_title} 启动 (PID={os.getpid()}, URL={app_url})")
 
-    threading.Thread(
-        target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning"),
-        daemon=True,
-    ).start()
+    def _release_all_runtimes() -> None:
+        adapter_obj = getattr(app.state, "adapter", None)
+        if adapter_obj is None:
+            return
+        with contextlib.suppress(Exception):
+            data = adapter_obj.list_accounts(refresh_usage=False)
+            for acc in (data.get("accounts") or []):
+                name = str(acc.get("account") or "").strip()
+                if name:
+                    with contextlib.suppress(Exception):
+                        adapter_obj.stop_runtime(account=name, stop_all_for_account=True)
+
+    def _serve_uvicorn() -> None:
+        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
+        uvicorn.Server(uv_cfg).run()
+
+    threading.Thread(target=_serve_uvicorn, daemon=True).start()
 
     if not args.no_browser:
         def _open_when_ready():
@@ -655,6 +745,7 @@ def run_desktop_main(
                 job_mgr=app.state.job_mgr,
                 cleanup_fn=cleanup_runtime_files,
                 log_fn=log_line,
+                on_release_all=_release_all_runtimes,
             )
     except KeyboardInterrupt:
         pass

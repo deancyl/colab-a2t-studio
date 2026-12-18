@@ -148,6 +148,7 @@ class A2TJobManager:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._fallback_cpu_events: Dict[str, threading.Event] = {}
+        self._retry_now_events: Dict[str, threading.Event] = {}
         self._threads: Dict[str, threading.Thread] = {}
         self._idle_stop_timers: Dict[Tuple[str, str], threading.Timer] = {}
         self._load_existing_jobs()
@@ -338,14 +339,18 @@ class A2TJobManager:
             "output_dir": str(jdir / "outputs"),
             "logs": [f"{_ts_prefix()} 任务已创建：{len(clean_files)} 个文件，{route['reason']}"],
             "error": "",
+            "conflict_412": None,
+            "pending_pro_runtime": None,
         }
 
         ev = threading.Event()
         fb_ev = threading.Event()
+        rn_ev = threading.Event()
         with self._lock:
             self._jobs[job_id] = job
             self._cancel_events[job_id] = ev
             self._fallback_cpu_events[job_id] = fb_ev
+            self._retry_now_events[job_id] = rn_ev
             self._save_job_locked(job)
 
         t = threading.Thread(
@@ -384,6 +389,20 @@ class A2TJobManager:
                 fb_ev.set()
             job["stage_label"] = "正在立即切换至免费 CPU..."
             job["logs"].append(f"{_ts_prefix()} ⚡ 收到指令：不等 GPU 了，立即切换至免费 CPU (asr-cpu-task)！")
+            self._save_job_locked(job)
+        return True
+
+    def retry_gpu_now(self, job_id: str) -> bool:
+        """Wake a waiting_gpu job immediately to probe Colab without waiting out the 60s interval."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job.get("status") != "waiting_gpu":
+                return False
+            rn_ev = self._retry_now_events.get(job_id)
+            if rn_ev:
+                rn_ev.set()
+            job["stage_label"] = "收到「立即重问」指令，正在马上再试一次..."
+            job["logs"].append(f"{_ts_prefix()} ⚡ 收到指令：跳过当前等待间隔，立即再询问一次 Colab 算力...")
             self._save_job_locked(job)
         return True
 
@@ -470,6 +489,10 @@ class A2TJobManager:
         last_err = "未能分配到可用 Colab 运行时"
         hard_failed_accounts: set[str] = set()
 
+        retry_now_ev = self._retry_now_events.get(job_id)
+        probe_fn = getattr(self.adapter, "probe_account_eligibility", None)
+        adopt_fn = getattr(self.adapter, "adopt_runtime", None)
+
         def _try_once(hw: Optional[str], sess: str) -> Tuple[Optional[Tuple[str, Optional[str], str]], bool, str]:
             hw_label = hw or "CPU"
             saw_retryable = False
@@ -482,7 +505,32 @@ class A2TJobManager:
                 if fallback_cpu_ev and fallback_cpu_ev.is_set() and hw is not None:
                     return None, False, "用户手动切换免费 CPU"
                 self._cancel_pro_idle_stop(acc, sess)
+
+                # Pre-flight eligibility probe & adopt existing runtime before creating a new one
+                if hw is not None and callable(probe_fn):
+                    try:
+                        probe = probe_fn(acc, gpu=hw)
+                    except Exception:
+                        probe = None
+                    if isinstance(probe, dict) and probe.get("ok"):
+                        if probe.get("gpu_eligible") is False:
+                            self._append_log(job_id, f"⏭️ 账号 [{acc}] 当前无 {hw_label} 资格（ccu-info 预检），跳过。")
+                            local_err = f"{acc} ({hw_label}): 账号当前无 {hw_label} 资格"
+                            continue
+                        if int(probe.get("assignments_count") or 0) > 0 and callable(adopt_fn):
+                            try:
+                                adopted = adopt_fn(account=acc, session_name=sess, gpu=hw)
+                            except Exception:
+                                adopted = None
+                            if isinstance(adopted, dict) and adopted.get("adopted"):
+                                actual_gpu = adopted.get("gpu") or hw
+                                actual_label = str(actual_gpu or "CPU").upper()
+                                self._append_log(job_id, f"♻️ 已自动领养账号 [{acc}] 现有 {actual_label} 运行时，免排队不撞 412。")
+                                return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
+
                 self._append_log(job_id, f"🔌 正在为账号 [{acc}] 分配 {hw_label} 运行时（会话 {sess}）...")
+                if mode == "pro":
+                    self._update_job(job_id, pending_pro_runtime={"account": acc, "session_name": sess, "hardware": hw_label})
                 try:
                     res = self.adapter.create_runtime(
                         account=acc,
@@ -490,6 +538,8 @@ class A2TJobManager:
                         gpu=hw,
                         high_mem=False,
                     )
+                    if mode == "pro":
+                        self._update_job(job_id, pending_pro_runtime=None)
                     if isinstance(res, dict) and res.get("ok") is False:
                         raise BridgeAdapterError(str(res.get("error") or "create_runtime failed"))
                     actual_gpu = res.get("gpu") if isinstance(res, dict) else hw
@@ -501,7 +551,21 @@ class A2TJobManager:
                     )
                     return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
                 except Exception as exc:
-                    err_kind, zh_hint = _classify_gpu_provision_error(str(exc), getattr(exc, "code", ""))
+                    if mode == "pro":
+                        self._update_job(job_id, pending_pro_runtime=None)
+                    err_str = str(exc)
+                    if hw is not None and callable(adopt_fn) and any(
+                        tok in err_str.lower() for tok in ("timeout", "timed out", "502", "503", "504")
+                    ):
+                        try:
+                            adopted = adopt_fn(account=acc, session_name=sess, gpu=hw)
+                        except Exception:
+                            adopted = None
+                        if isinstance(adopted, dict) and adopted.get("adopted"):
+                            actual_gpu = adopted.get("gpu") or hw
+                            self._append_log(job_id, f"♻️ 分配请求超时后已成功领养账号 [{acc}] 云端实例。")
+                            return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
+                    err_kind, zh_hint = _classify_gpu_provision_error(err_str, getattr(exc, "code", ""))
                     if err_kind == "out_of_stock":
                         local_err = f"{acc} ({hw_label}): {exc}"
                         saw_retryable = True
@@ -509,6 +573,16 @@ class A2TJobManager:
                         continue
                     if err_kind in {"too_many_runtimes", "auth"}:
                         hard_failed_accounts.add(acc)
+                    if err_kind == "too_many_runtimes":
+                        self._update_job(
+                            job_id,
+                            conflict_412={
+                                "account": acc,
+                                "hardware": hw_label,
+                                "colab_url": "https://colab.research.google.com/",
+                                "message": zh_hint,
+                            },
+                        )
                     if zh_hint:
                         local_err = f"{acc} ({hw_label}): {zh_hint}（原始信息：{exc}）"
                         self._append_log(job_id, f"❌ 账号 [{acc}] {hw_label} 快速中止（不盲等）：{zh_hint}")
@@ -572,12 +646,15 @@ class A2TJobManager:
                         f"🕒 没有空闲的 {primary_label}，已进入后台低频排队（约每 {interval_sec:g}s 询问一次，上限 {wait_gpu_max_minutes:g} 分钟，等待期间不分配机器不烧算力；可随时取消或切换 CPU）。",
                     )
 
-                # Interruptible sleep so cancel or fallback-cpu responds immediately
+                # Interruptible sleep so cancel, retry-now, or fallback-cpu responds immediately
                 sleep_deadline = min(time.monotonic() + interval_sec, wait_started + max_wait_sec)
                 while time.monotonic() < sleep_deadline:
                     if cancel_ev.is_set():
                         raise RuntimeError("任务已取消")
                     if fallback_cpu_ev and fallback_cpu_ev.is_set():
+                        break
+                    if retry_now_ev and retry_now_ev.is_set():
+                        retry_now_ev.clear()
                         break
                     step = min(0.25, max(0.01, sleep_deadline - time.monotonic()))
                     time.sleep(step)

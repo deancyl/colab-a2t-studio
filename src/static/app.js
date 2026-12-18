@@ -126,13 +126,16 @@
           ? `<span class="acc-badge pro">Pro · ${Number(a.ccu_balance || 0).toFixed(1)} CCU</span>`
           : `<span class="acc-badge">Free</span>`;
         return `
-          <label class="acc-item">
-            <span class="acc-left">
+          <div class="acc-item">
+            <label class="acc-left">
               <input type="checkbox" class="acc-chk" value="${escapeHtml(a.account)}" ${checked} />
               <span class="acc-name" title="${escapeHtml(a.email || a.account)}">${escapeHtml(a.account)}</span>
+            </label>
+            <span class="acc-right">
+              ${badge}
+              <button type="button" class="acc-remove-btn" data-acc="${escapeHtml(a.account)}" title="解绑该账号">解绑</button>
             </span>
-            ${badge}
-          </label>`;
+          </div>`;
       })
       .join("");
 
@@ -141,6 +144,26 @@
         if (chk.checked) state.selectedAccounts.add(chk.value);
         else state.selectedAccounts.delete(chk.value);
         updateRoutePreview();
+      });
+    });
+
+    box.querySelectorAll(".acc-remove-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const acct = btn.dataset.acc || "";
+        if (!acct) return;
+        if (!window.confirm(`确定解绑账号「${acct}」吗？解绑后仅删除本地授权缓存，不会影响你的 Google 账号本身。`)) return;
+        try {
+          await api("/api/accounts/remove", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ account: acct }),
+          });
+          state.selectedAccounts.delete(acct);
+          toast(`🗑️ 已解绑账号 ${acct}`);
+          await refreshAccounts(false);
+        } catch (e) {
+          toast(`解绑失败: ${e.message}`);
+        }
       });
     });
   }
@@ -316,9 +339,11 @@
       $("jobProgressBar").style.width = "0%";
       $("jobStageText").textContent = "等待启动";
       $("jobEtaText").textContent = "--";
+      $("btnRetryGpuNow").classList.add("hidden");
       $("btnFallbackCpu").classList.add("hidden");
       $("btnCancelJob").classList.add("hidden");
       $("btnOpenOutputDir").classList.add("hidden");
+      $("conflict412Banner").classList.add("hidden");
       renderLogsIncremental(null);
       return;
     }
@@ -337,9 +362,18 @@
       : `${Math.round(Number(job.progress_pct || 0))}%`;
 
     const isRunning = !["completed", "failed", "cancelled"].includes(job.status);
+    $("btnRetryGpuNow").classList.toggle("hidden", job.status !== "waiting_gpu");
     $("btnFallbackCpu").classList.toggle("hidden", !(job.status === "waiting_gpu" && job.mode === "free"));
     $("btnCancelJob").classList.toggle("hidden", !isRunning);
     $("btnOpenOutputDir").classList.toggle("hidden", job.status !== "completed");
+
+    const c412 = job.conflict_412;
+    if (c412 && c412.message) {
+      $("conflict412Text").textContent = `⚠️ [${c412.account || "账号"}] ${c412.message}`;
+      $("conflict412Banner").classList.remove("hidden");
+    } else {
+      $("conflict412Banner").classList.add("hidden");
+    }
     renderLogsIncremental(job);
   }
 
@@ -549,6 +583,9 @@
       } else {
         $("cliUpgradeBanner").classList.add("hidden");
       }
+      if (h.buildStale || h.build_stale || h.needs_restart) {
+        $("restartBanner").classList.remove("hidden");
+      }
       $("hotwordsBadge").textContent = String(hw.count || 0);
       $("txtHotwords").value = hw.raw || "";
     } catch (_) {}
@@ -757,6 +794,69 @@
       try {
         await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/open-output`, { method: "POST" });
       } catch (e) { toast(e.message); }
+    });
+
+    $("btnDismissRestartBanner").addEventListener("click", () => {
+      $("restartBanner").classList.add("hidden");
+    });
+
+    // 3 scenario presets ("傻瓜最优预设")
+    function applyScenarioPreset(presetKey) {
+      document.querySelectorAll("#presetGrid .preset-card").forEach((c) => {
+        c.classList.toggle("active", c.dataset.preset === presetKey);
+      });
+      if (presetKey === "meeting") {
+        $("chkUseSpk").checked = true;
+        $("selFreeStrategy").value = "auto";
+        applyModeUI("free", true);
+        savePreferences({ use_spk: true, free_hardware_strategy: "auto", preferred_mode: "free" });
+      } else if (presetKey === "solo") {
+        $("chkUseSpk").checked = false;
+        $("selFreeStrategy").value = "auto";
+        applyModeUI("free", true);
+        savePreferences({ use_spk: false, free_hardware_strategy: "auto", preferred_mode: "free" });
+      } else if (presetKey === "cpu_only") {
+        $("selFreeStrategy").value = "cpu";
+        applyModeUI("free", true);
+        savePreferences({ free_hardware_strategy: "cpu", preferred_mode: "free" });
+      }
+      updateRoutePreview();
+    }
+    document.querySelectorAll("#presetGrid .preset-card").forEach((card) => {
+      card.addEventListener("click", () => applyScenarioPreset(card.dataset.preset));
+    });
+
+    $("btnRetryGpuNow").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        await api(`/api/a2t/jobs/${encodeURIComponent(state.activeJobId)}/retry-now`, { method: "POST" });
+        toast("⚡ 已立即触发新一轮算力询问...");
+        await pollJobs();
+      } catch (e) { toast(e.message); }
+    });
+
+    $("btnOpenColab412").addEventListener("click", async () => {
+      try {
+        await api("/api/system/open-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://colab.research.google.com/" }),
+        });
+      } catch (_) {
+        window.open("https://colab.research.google.com/", "_blank");
+      }
+    });
+    $("btnReleaseAll412").addEventListener("click", () => $("btnStopAllRuntimes").click());
+
+    $("btnCopyOAuthUrl").addEventListener("click", async () => {
+      const href = $("oauthUrlAnchor").href || "";
+      if (!href || href === "#") return;
+      try {
+        await navigator.clipboard.writeText(href);
+        toast("📋 已复制 OAuth 授权链接到剪贴板");
+      } catch (_) {
+        toast("复制失败，请手动选中链接复制");
+      }
     });
 
     // Log controls

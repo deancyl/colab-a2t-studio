@@ -150,12 +150,10 @@ def _build_local_service(bridge_home: Path) -> Any:
     return ColabService(paths, repo, token_store, config, auth_manager, router)
 
 
-def _dispatch(action: str, params: Dict[str, Any]) -> Any:
-    bridge_home = _setup_sys_path()
+def _dispatch_with_svc(svc: Any, action: str, params: Dict[str, Any]) -> Any:
     if action in {"create_runtime", "exec_code", "exec_file"}:
         os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(int(params.get("assign_retries", 1)))
         os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
-    svc = _build_local_service(bridge_home)
 
     if action == "get_access_token":
         acc_name = str(params.get("account") or "").strip()
@@ -318,6 +316,12 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             label=params.get("label") or None,
         )
 
+    if action == "remove_account":
+        acct = str(params.get("account") or "").strip()
+        if not acct:
+            raise ValueError("remove_account requires account")
+        return svc.auth_manager.remove_account(acct)
+
     if action == "probe_account_eligibility":
         from pydantic import BaseModel, ConfigDict
 
@@ -349,7 +353,67 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
     raise ValueError(f"Unsupported bridge RPC action: {action!r}")
 
 
+def _dispatch(action: str, params: Dict[str, Any]) -> Any:
+    bridge_home = _setup_sys_path()
+    svc = _build_local_service(bridge_home)
+    return _dispatch_with_svc(svc, action, params)
+
+
+def _serve_forever() -> int:
+    """Long-lived NDJSON RPC loop isolating real protocol stdout via os.dup(1)."""
+    proto_fd = os.dup(1)
+    proto_out = os.fdopen(proto_fd, "wb", buffering=0)
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, 1)
+        os.close(devnull_fd)
+    except Exception:
+        pass
+    sys.stdout = sys.stderr
+
+    def _emit(payload: Dict[str, Any]) -> None:
+        raw_out = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        proto_out.write(raw_out)
+        proto_out.flush()
+
+    svc = None
+    try:
+        for raw_line in sys.stdin.buffer:
+            line = raw_line.decode("utf-8-sig", errors="replace").strip()
+            if not line:
+                continue
+            req_id = None
+            try:
+                req = json.loads(line)
+                req_id = req.get("id")
+                action = str(req.get("action") or "").strip()
+                if action == "__shutdown__":
+                    _emit({"id": req_id, "ok": True, "data": {"bye": True}})
+                    return 0
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+                if svc is None:
+                    bridge_home = _setup_sys_path()
+                    svc = _build_local_service(bridge_home)
+                data = _dispatch_with_svc(svc, action, params)
+                _emit({"id": req_id, "ok": True, "data": data})
+            except Exception as exc:
+                code = getattr(exc, "code", type(exc).__name__)
+                details = getattr(exc, "details", None)
+                payload: Dict[str, Any] = {"id": req_id, "ok": False, "error": str(exc), "code": str(code)}
+                if details is not None:
+                    payload["details"] = details
+                _emit(payload)
+    finally:
+        try:
+            proto_out.close()
+        except Exception:
+            pass
+    return 0
+
+
 def main() -> int:
+    if "--serve" in sys.argv[1:]:
+        return _serve_forever()
     raw = sys.stdin.buffer.read().decode("utf-8-sig").strip()
     if not raw:
         sys.stdout.write(json.dumps({"ok": False, "error": "Empty RPC request", "code": "EMPTY_REQUEST"}))

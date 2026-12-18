@@ -584,6 +584,165 @@ class TestEndToEndAPI(unittest.TestCase):
             self.assertEqual(final_job["status"], "failed")
             self.assertEqual(adapter.attempts, 1)
             self.assertIn("412", str(final_job.get("error") or ""))
+            self.assertIsInstance(final_job.get("conflict_412"), dict)
+            self.assertEqual(final_job["conflict_412"].get("account"), "pro_1")
+            self.assertIn("colab.research.google.com", str(final_job["conflict_412"].get("colab_url") or ""))
+
+    def test_health_multikey_remove_account_and_bounded_log(self) -> None:
+        from src.core.desktop_shell import append_bounded_log, compute_disk_build_id
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+
+            # compute_disk_build_id tracks .js/.css/.html changes
+            watch_dir = tdir / "src_watch"
+            (watch_dir / "static").mkdir(parents=True)
+            js_file = watch_dir / "static" / "app.js"
+            js_file.write_text("console.log(1);\n", encoding="utf-8")
+            bid1 = compute_disk_build_id(watch_dir)
+            time.sleep(0.02)
+            js_file.write_text("console.log(2222);\n", encoding="utf-8")
+            bid2 = compute_disk_build_id(watch_dir)
+            self.assertNotEqual(bid1, bid2)
+
+            # append_bounded_log keeps log file bounded
+            log_file = tdir / "app.log"
+            for i in range(60):
+                append_bounded_log(log_file, f"line-{i}-" + ("x" * 100), max_bytes=2048)
+            self.assertLessEqual(log_file.stat().st_size, 2200)
+            self.assertIn("line-59-", log_file.read_text(encoding="utf-8"))
+
+            removed_accounts: list[str] = []
+
+            class RemovableAdapter(FakeColabAdapter):
+                def remove_account(self, account: str):
+                    removed_accounts.append(account)
+                    return {"ok": True, "account": account, "removed": True}
+
+            adapter = RemovableAdapter(accounts=[{"account": "free_1", "tier": "free", "ccu_balance": 0.0}])
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+
+            h = client.get("/api/health").json()
+            self.assertIn("buildStale", h)
+            self.assertIn("build_stale", h)
+            self.assertIn("needs_restart", h)
+            self.assertEqual(h["buildStale"], h["needs_restart"])
+
+            rm = client.post("/api/accounts/remove", json={"account": "free_1"})
+            self.assertEqual(rm.status_code, 200)
+            self.assertEqual(removed_accounts, ["free_1"])
+
+    def test_waiting_gpu_retry_now_and_probe_adopt_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            demo_audio = tdir / "demo.wav"
+            demo_audio.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            # Part 1: retry-now wakes waiting_gpu immediately without waiting 30s
+            adapter = FakeColabAdapter(
+                accounts=[{"account": "free_1", "tier": "free", "ccu_balance": 0.0}],
+                fail_t4_times=1,
+            )
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter,
+            )
+            client = TestClient(app)
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 1200.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                    "wait_gpu_enabled": True,
+                    "wait_gpu_interval_sec": 30.0,
+                    "wait_gpu_max_minutes": 10.0,
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if client.get(f"/api/a2t/jobs/{jid}").json()["job"]["status"] == "waiting_gpu":
+                    break
+                time.sleep(0.05)
+
+            t0 = time.monotonic()
+            rn = client.post(f"/api/a2t/jobs/{jid}/retry-now")
+            self.assertEqual(rn.status_code, 200)
+            deadline = time.time() + 5.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "completed")
+            self.assertLess(time.monotonic() - t0, 5.0)
+
+            # Part 2: probe_account_eligibility -> adopt_runtime avoids create_runtime
+            adopted_calls: list[str] = []
+
+            class AdoptableAdapter(FakeColabAdapter):
+                def probe_account_eligibility(self, account: str, gpu: str = "T4"):
+                    return {"ok": True, "gpu_eligible": True, "assignments_count": 1}
+
+                def adopt_runtime(self, *, account: str, session_name: str, gpu: str = "T4"):
+                    adopted_calls.append(f"{account}:{gpu}")
+                    return {"ok": True, "adopted": True, "account": account, "session_name": session_name, "gpu": gpu}
+
+            adapter2 = AdoptableAdapter(accounts=[{"account": "free_1", "tier": "free", "ccu_balance": 0.0}])
+            app2 = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs2"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "poll_interval_sec": 0.05,
+                },
+                adapter_override=adapter2,
+            )
+            client2 = TestClient(app2)
+            r2 = client2.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(demo_audio), "name": "demo.wav", "duration_sec": 1200.0, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "t4",
+                    "selected_accounts": ["free_1"],
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            jid2 = r2.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                jr2 = client2.get(f"/api/a2t/jobs/{jid2}").json()["job"]
+                if jr2["status"] in {"completed", "failed", "cancelled"}:
+                    self.assertEqual(jr2["status"], "completed")
+                    break
+                time.sleep(0.05)
+            self.assertEqual(adopted_calls, ["free_1:T4"])
+            self.assertEqual(adapter2.created_runtimes, [])
 
 
 if __name__ == "__main__":

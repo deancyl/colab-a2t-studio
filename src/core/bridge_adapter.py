@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
+import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -62,6 +67,202 @@ def _is_idempotent_rpc_retry_safe(action: str, params: Optional[Dict[str, Any]])
     return False
 
 
+_TRANSPORT_ERROR_TOKENS = (
+    "ssl",
+    "eof occurred in violation of protocol",
+    "remote end closed connection",
+    "connection aborted",
+    "connection reset",
+    "connectionerror",
+    "proxyerror",
+    "readtimeout",
+    "read timed out",
+    "connecttimeout",
+    "winerror 10054",
+    "connection was lost",
+)
+
+
+def is_transport_error(err_text: Any) -> bool:
+    """Detect broken TLS/socket/proxy transport errors where persistent worker pool should be recycled."""
+    low = str(err_text or "").lower()
+    if "412" in low or "too many assignments" in low:
+        return False
+    return any(tok in low for tok in _TRANSPORT_ERROR_TOKENS)
+
+
+class _PersistentBridgeWorker:
+    """Single long-lived `bridge_worker_cli.py --serve` subprocess communicating via NDJSON."""
+
+    def __init__(self, python_exe: str, worker_cli: str, env: Dict[str, str], config_key: Tuple[str, ...]) -> None:
+        self.config_key = config_key
+        self.last_used_mono = time.monotonic()
+        self._closed = False
+        self._proc = subprocess.Popen(
+            [python_exe, worker_cli, "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        self._resp_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        stdout = self._proc.stdout
+        if stdout is None:
+            self._resp_q.put(None)
+            return
+        try:
+            for raw in stdout:
+                line = safe_decode(raw).strip()
+                if line:
+                    self._resp_q.put(line)
+        except Exception:
+            pass
+        finally:
+            self._resp_q.put(None)
+
+    def is_alive(self) -> bool:
+        return (not self._closed) and (self._proc.poll() is None)
+
+    def call(self, action: str, params: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+        if not self.is_alive() or self._proc.stdin is None:
+            raise BridgeAdapterError("常驻 bridge worker 已退出", code="RPC_PROCESS_ERROR")
+        req_id = uuid.uuid4().hex[:12]
+        line = json.dumps({"id": req_id, "action": action, "params": params}, ensure_ascii=False) + "\n"
+        try:
+            self._proc.stdin.write(line.encode("utf-8"))
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self.kill()
+            raise BridgeAdapterError(f"写入常驻 bridge worker 失败: {exc}", code="RPC_PROCESS_ERROR") from exc
+
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self.kill()
+                raise BridgeAdapterError(f"Colab 请求 '{action}' 超时（>{timeout_sec:.0f}s）", code="RPC_TIMEOUT")
+            try:
+                raw_resp = self._resp_q.get(timeout=rem)
+            except queue.Empty as exc:
+                self.kill()
+                raise BridgeAdapterError(f"Colab 请求 '{action}' 超时（>{timeout_sec:.0f}s）", code="RPC_TIMEOUT") from exc
+            if raw_resp is None:
+                rc = self._proc.poll()
+                self.kill()
+                raise BridgeAdapterError(f"常驻 bridge worker 意外退出 (rc={rc})", code="RPC_PROCESS_ERROR")
+            try:
+                parsed = json.loads(raw_resp)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            resp_id = parsed.get("id")
+            if resp_id is not None and resp_id != req_id:
+                continue
+            self.last_used_mono = time.monotonic()
+            return parsed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            if self._proc.poll() is None and self._proc.stdin is not None:
+                self._proc.stdin.write(b'{"id":"shutdown","action":"__shutdown__","params":{}}\n')
+                self._proc.stdin.flush()
+                self._proc.stdin.close()
+        with contextlib.suppress(Exception):
+            self._proc.wait(timeout=1.5)
+        self.kill()
+
+    def kill(self) -> None:
+        self._closed = True
+        with contextlib.suppress(Exception):
+            if self._proc.stdin:
+                self._proc.stdin.close()
+        with contextlib.suppress(Exception):
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=1.0)
+        with contextlib.suppress(Exception):
+            if self._proc.stdout:
+                self._proc.stdout.close()
+
+
+class _PersistentBridgeWorkerPool:
+    """Thread-safe pool of reusable persistent bridge workers."""
+
+    def __init__(self, max_workers: int = 4, idle_ttl_sec: float = 300.0) -> None:
+        self.max_workers = max(1, int(max_workers))
+        self.idle_ttl_sec = max(10.0, float(idle_ttl_sec))
+        self._lock = threading.Lock()
+        self._idle: deque[_PersistentBridgeWorker] = deque()
+        self._active: set[_PersistentBridgeWorker] = set()
+        self._closed = False
+
+    def _evict_expired_locked(self, config_key: Tuple[str, ...]) -> List[_PersistentBridgeWorker]:
+        now = time.monotonic()
+        stale: List[_PersistentBridgeWorker] = []
+        kept: deque[_PersistentBridgeWorker] = deque()
+        while self._idle:
+            w = self._idle.popleft()
+            if (not w.is_alive()) or w.config_key != config_key or (now - w.last_used_mono) > self.idle_ttl_sec:
+                stale.append(w)
+            else:
+                kept.append(w)
+        self._idle = kept
+        return stale
+
+    def acquire(self, python_exe: str, worker_cli: str, env: Dict[str, str], config_key: Tuple[str, ...]) -> _PersistentBridgeWorker:
+        stale: List[_PersistentBridgeWorker] = []
+        with self._lock:
+            if self._closed:
+                raise BridgeAdapterError("bridge worker 池已关闭", code="POOL_CLOSED")
+            stale = self._evict_expired_locked(config_key)
+            if self._idle:
+                worker = self._idle.pop()
+                self._active.add(worker)
+                for s in stale:
+                    threading.Thread(target=s.close, daemon=True).start()
+                return worker
+        for s in stale:
+            threading.Thread(target=s.close, daemon=True).start()
+        worker = _PersistentBridgeWorker(python_exe, worker_cli, env, config_key)
+        with self._lock:
+            self._active.add(worker)
+        return worker
+
+    def release(self, worker: _PersistentBridgeWorker, *, healthy: bool) -> None:
+        to_close: Optional[_PersistentBridgeWorker] = None
+        with self._lock:
+            self._active.discard(worker)
+            if self._closed or (not healthy) or (not worker.is_alive()) or len(self._idle) >= self.max_workers:
+                to_close = worker
+            else:
+                self._idle.append(worker)
+        if to_close is not None:
+            to_close.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            workers = list(self._idle) + list(self._active)
+            self._idle.clear()
+            self._active.clear()
+        for w in workers:
+            with contextlib.suppress(Exception):
+                w.close()
+
+
 class BridgeAdapterError(RuntimeError):
     def __init__(self, message: str, code: str = "BRIDGE_ERROR", details: Any = None) -> None:
         super().__init__(message)
@@ -110,6 +311,13 @@ class ColabBridgeAdapter:
         self._mcp_token_cache: Dict[str, Tuple[str, float]] = {}
         self._mcp_specs_cache: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
         self.worker_cli = Path(__file__).resolve().parent / "bridge_worker_cli.py"
+        self._pool = _PersistentBridgeWorkerPool(max_workers=4, idle_ttl_sec=300.0)
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            pool.close()
 
     def update_quota_projects(self, mapping: Dict[str, str]) -> None:
         with self._mcp_lock:
@@ -413,89 +621,60 @@ class ColabBridgeAdapter:
             env["NO_PROXY"] = no_val
             env["no_proxy"] = no_val
 
-        req_bytes = json.dumps({"action": action, "params": params or {}}, ensure_ascii=False).encode("utf-8")
+        config_key = (
+            str(resolved["python"]),
+            str(resolved["src_dir"]),
+            str(resolved["home_dir"]),
+            proxy_url,
+        )
         delays = (0.0,) + _WIN_ACCESS_RETRY_DELAYS
         last_parsed_err: Optional[BridgeAdapterError] = None
-        proc: Optional[subprocess.CompletedProcess[bytes]] = None
-        stdout_text = ""
-        stderr_text = ""
 
         for attempt_idx, delay in enumerate(delays):
             if delay > 0:
                 time.sleep(delay)
+            worker: Optional[_PersistentBridgeWorker] = None
+            healthy = False
             try:
-                proc = subprocess.run(
-                    [str(resolved["python"]), str(self.worker_cli)],
-                    input=req_bytes,
-                    capture_output=True,
-                    env=env,
-                    timeout=timeout_sec,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise BridgeAdapterError(
-                    f"Colab 请求 '{action}' 超时（>{timeout_sec:.0f}s）",
-                    code="RPC_TIMEOUT",
-                ) from exc
-            except OSError as exc:
-                is_win_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in {5, 32}
-                if is_win_lock and attempt_idx < len(delays) - 1:
-                    continue
-                raise
-
-            stdout_text = safe_decode(proc.stdout).strip()
-            stderr_text = safe_decode(proc.stderr).strip()
-
-            parsed: Optional[Dict[str, Any]] = None
-            if stdout_text:
-                for line in reversed(stdout_text.splitlines()):
-                    line_s = line.strip()
-                    if line_s.startswith("{") and line_s.endswith("}"):
-                        try:
-                            cand = json.loads(line_s)
-                            if isinstance(cand, dict) and "ok" in cand:
-                                parsed = cand
-                                break
-                        except json.JSONDecodeError:
-                            pass
-                if parsed is None:
-                    try:
-                        cand = json.loads(stdout_text)
-                        if isinstance(cand, dict):
-                            parsed = cand
-                    except json.JSONDecodeError:
-                        parsed = None
-
-            if isinstance(parsed, dict) and parsed.get("ok"):
-                return parsed.get("data")
-
-            if isinstance(parsed, dict) and not parsed.get("ok"):
-                err_msg = str(parsed.get("error") or stderr_text or f"RPC '{action}' failed")
+                worker = self._pool.acquire(str(resolved["python"]), str(self.worker_cli), env, config_key)
+                parsed = worker.call(action, params or {}, timeout_sec=timeout_sec)
+                if isinstance(parsed, dict) and parsed.get("ok"):
+                    healthy = True
+                    return parsed.get("data")
+                err_msg = str(parsed.get("error") or f"RPC '{action}' failed")
                 err_code = str(parsed.get("code") or "RPC_FAILED")
+                healthy = not is_transport_error(err_msg)
                 last_parsed_err = BridgeAdapterError(err_msg, code=err_code, details=parsed.get("details"))
                 if (
                     attempt_idx < len(delays) - 1
                     and _is_idempotent_rpc_retry_safe(action, params)
-                    and _is_transient_windows_access_error(err_msg, err_code)
+                    and (_is_transient_windows_access_error(err_msg, err_code) or not healthy)
                 ):
                     continue
                 raise last_parsed_err
-
-            if (
-                attempt_idx < len(delays) - 1
-                and _is_idempotent_rpc_retry_safe(action, params)
-                and _is_transient_windows_access_error(stderr_text or stdout_text, "")
-            ):
-                continue
-            break
+            except BridgeAdapterError as exc:
+                healthy = False
+                last_parsed_err = exc
+                if (
+                    attempt_idx < len(delays) - 1
+                    and _is_idempotent_rpc_retry_safe(action, params)
+                    and exc.code in {"RPC_PROCESS_ERROR"}
+                ):
+                    continue
+                raise
+            except OSError as exc:
+                healthy = False
+                is_win_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in {5, 32}
+                if is_win_lock and attempt_idx < len(delays) - 1:
+                    continue
+                raise
+            finally:
+                if worker is not None:
+                    self._pool.release(worker, healthy=healthy)
 
         if last_parsed_err is not None:
             raise last_parsed_err
-        rc = proc.returncode if proc is not None else -1
-        raise BridgeAdapterError(
-            stderr_text or stdout_text or f"colab-bridge RPC '{action}' exited with code {rc}",
-            code="RPC_PROCESS_ERROR",
-        )
+        raise BridgeAdapterError(f"colab-bridge RPC '{action}' failed", code="RPC_PROCESS_ERROR")
 
     def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
         res = self._call(
@@ -872,3 +1051,11 @@ class ColabBridgeAdapter:
             timeout_sec=60.0,
         )
         return res if isinstance(res, dict) else {}
+
+    def remove_account(self, account: str) -> Dict[str, Any]:
+        res = self._call(
+            "remove_account",
+            {"account": account},
+            timeout_sec=30.0,
+        )
+        return res if isinstance(res, dict) else {"ok": True, "account": account, "removed": True}

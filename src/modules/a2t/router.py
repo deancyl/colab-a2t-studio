@@ -298,6 +298,13 @@ def create_a2t_router(
             raise HTTPException(status_code=409, detail="仅免费模式且正在排队等 GPU 的任务可立即切换 CPU")
         return {"ok": True}
 
+    @router.post("/jobs/{job_id}/retry-now")
+    def api_retry_now(job_id: str):
+        ok = job_mgr.retry_gpu_now(job_id)
+        if not ok:
+            raise HTTPException(status_code=409, detail="仅正在排队等 GPU 的任务支持立即重问")
+        return {"ok": True}
+
     @router.delete("/jobs/{job_id}")
     def api_delete_job(job_id: str):
         try:

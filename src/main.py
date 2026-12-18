@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -38,8 +39,10 @@ from core.bridge_adapter import ColabBridgeAdapter  # noqa: E402
 from core.colab_mcp_client import DEFAULT_COLAB_MCP_ENDPOINT  # noqa: E402
 from core.desktop_shell import (  # noqa: E402
     AppShellConfig,
+    append_bounded_log,
     compute_disk_build_id,
     create_shell_app,
+    ensure_valid_stdio,
     launch_edge_app,
     load_shell_config,
     run_desktop_main,
@@ -164,7 +167,19 @@ def create_app(
     return app
 
 
+def _install_crash_hook() -> None:
+    def _excepthook(exc_type, exc_value, exc_tb):
+        tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        append_bounded_log(LOGS_DIR / "crash.log", f"UNCAUGHT EXCEPTION:\n{tb_txt}")
+        if sys.__excepthook__ is not None:
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _excepthook
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    ensure_valid_stdio()
+    _install_crash_hook()
     return run_desktop_main(
         SHELL_CFG,
         argv=argv,
