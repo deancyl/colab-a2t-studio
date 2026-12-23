@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import json
 import os
-import re
 import subprocess
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 
 try:
+    from ...core.desktop_shell import detect_colab_cli_info
     from ...core.storage_utils import safe_decode
     from .engine_bridge import (
         A2TEngineBridge,
@@ -25,6 +24,7 @@ try:
     )
     from .job_manager import A2TJobManager, JobConflictError, _safe_filename
 except (ImportError, ValueError):
+    from core.desktop_shell import detect_colab_cli_info  # type: ignore
     from core.storage_utils import safe_decode  # type: ignore
     from modules.a2t.engine_bridge import (  # type: ignore
         A2TEngineBridge,
@@ -36,48 +36,7 @@ except (ImportError, ValueError):
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 ALLOWED_UPLOAD_EXTS = SUPPORTED_MEDIA_EXTS | SUPPORTED_ARCHIVE_EXTS
-
-
-MIN_COLAB_CLI_VERSION = (0, 8, 1)
-
-
-def _parse_ver_tuple(ver: str) -> tuple[int, ...]:
-    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:3]]
-    return tuple(nums) if nums else (0, 0, 0)
-
-
-def _detect_colab_cli_info(adapter: Any) -> Dict[str, Any]:
-    """Read installed google-colab-cli version from local venv or sibling colab-bridge .venv without spawning."""
-    ver = ""
-    try:
-        ver = importlib.metadata.version("google-colab-cli")
-    except Exception:
-        pass
-    if not ver:
-        bdir = None
-        try:
-            if hasattr(adapter, "resolve_runtime_paths"):
-                rp = adapter.resolve_runtime_paths()
-                if isinstance(rp, dict):
-                    bdir = rp.get("home_dir")
-            if not bdir and hasattr(adapter, "resolve_bridge_dir"):
-                bdir = adapter.resolve_bridge_dir()
-            if bdir:
-                sp = Path(bdir) / ".venv" / "Lib" / "site-packages"
-                if sp.is_dir():
-                    for d in sorted(sp.glob("google_colab_cli-*.dist-info"), reverse=True):
-                        m = re.search(r"google_colab_cli-([0-9][0-9A-Za-z._-]*)\.dist-info$", d.name)
-                        if m:
-                            ver = m.group(1)
-                            break
-        except Exception:
-            pass
-    outdated = bool(ver and _parse_ver_tuple(ver) < MIN_COLAB_CLI_VERSION)
-    return {
-        "colab_cli_version": ver or "unknown",
-        "colab_cli_min_version": "0.8.1",
-        "colab_cli_outdated": outdated,
-    }
+_detect_colab_cli_info = detect_colab_cli_info  # Backward-compatible alias for tests/callers
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -112,7 +71,7 @@ def create_a2t_router(
     @router.get("/engine")
     def api_engine_status():
         info = dict(engine.health_check())
-        info.update(_detect_colab_cli_info(adapter))
+        info.update(detect_colab_cli_info(adapter))
         return {"ok": True, "engine": info}
 
     @router.post("/pick-files")

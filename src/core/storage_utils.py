@@ -89,6 +89,29 @@ def safe_read_json(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def append_bounded_log(path: Path, line: str, *, max_bytes: int = 2_000_000, keep_bytes: Optional[int] = None) -> None:
+    """Append a UTF-8 log line while capping file size to prevent unbounded growth."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(line)
+    with contextlib.suppress(OSError):
+        if path.is_file() and path.stat().st_size > max_bytes:
+            eff_keep = (max_bytes // 2) if keep_bytes is None else min(int(keep_bytes), max_bytes)
+            raw = path.read_bytes()
+            tail = raw[-max(1, eff_keep):]
+            nl = tail.find(b"\n")
+            if nl >= 0 and nl + 1 < len(tail):
+                tail = tail[nl + 1:]
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                tmp.write_bytes(tail)
+                atomic_replace_with_retry(tmp, path)
+            finally:
+                with contextlib.suppress(OSError):
+                    if tmp.exists():
+                        tmp.unlink()
+
+
 _FFMPEG_CACHE_LOCK = threading.Lock()
 _FFMPEG_CACHE_TTL_SEC = 60.0
 _FFMPEG_CACHE_DATA: Optional[Dict[str, Any]] = None

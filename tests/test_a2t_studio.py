@@ -1079,6 +1079,111 @@ class TestEndToEndAPI(unittest.TestCase):
         self.assertIn("syncPresetHighlight", app_js)
         self.assertNotIn("pendingJobPayload", app_js)
 
+    def test_v113_poll_timeout_triggers_pro_stop_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            a1 = tdir / "hang.wav"
+            a1.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            class HangingStatusAdapter(FakeColabAdapter):
+                def exec_code(self, *, account: str, session_name: str, code: str, timeout_sec: float = 300.0, auto_create: bool = False):
+                    if "transcribe_status" in code:
+                        return {
+                            "ok": True,
+                            "stdout": json.dumps({"status": "running", "stage": "transcribing", "completed_files": 0, "total_files": 1}),
+                        }
+                    return super().exec_code(account=account, session_name=session_name, code=code, timeout_sec=timeout_sec, auto_create=auto_create)
+
+            adapter = HangingStatusAdapter(accounts=[{"account": "pro_1", "tier": "pro", "ccu_balance": 50.0}])
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                },
+                adapter_override=adapter,
+            )
+            app.state.job_mgr.poll_interval_sec = 0.02
+            app.state.job_mgr.max_poll_sec_override = 0.12
+            client = TestClient(app)
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(a1), "name": "hang.wav", "duration_sec": 30.0, "size_mb": 0.01}],
+                    "mode": "pro",
+                    "pro_gpu": "T4",
+                    "pro_auto_stop": False,
+                    "selected_accounts": ["pro_1"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.03)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "failed")
+            self.assertIn("最大允许时长", str(final_job.get("error") or ""))
+            # Even with pro_auto_stop=False, failed job must immediately stop Pro runtime
+            self.assertTrue(any(r.get("account") == "pro_1" for r in adapter.stopped_runtimes))
+
+    def test_v113_poll_consecutive_errors_circuit_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            a1 = tdir / "err.wav"
+            a1.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            class BrokenPollAdapter(FakeColabAdapter):
+                def exec_code(self, *, account: str, session_name: str, code: str, timeout_sec: float = 300.0, auto_create: bool = False):
+                    if "transcribe_status" in code:
+                        raise RuntimeError("transient connection reset")
+                    return super().exec_code(account=account, session_name=session_name, code=code, timeout_sec=timeout_sec, auto_create=auto_create)
+
+            adapter = BrokenPollAdapter(accounts=[{"account": "pro_1", "tier": "pro", "ccu_balance": 50.0}])
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                },
+                adapter_override=adapter,
+            )
+            app.state.job_mgr.poll_interval_sec = 0.01
+            app.state.job_mgr.poll_max_consecutive_errors = 3
+            client = TestClient(app)
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(a1), "name": "err.wav", "duration_sec": 30.0, "size_mb": 0.01}],
+                    "mode": "pro",
+                    "pro_gpu": "T4",
+                    "selected_accounts": ["pro_1"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.03)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "failed")
+            self.assertIn("熔断止损", str(final_job.get("error") or ""))
+            self.assertTrue(any(r.get("account") == "pro_1" for r in adapter.stopped_runtimes))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,13 @@ data/
 logs/
 dist/
 vendor/
+# 敏感配置与凭据
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+
 *.lnk
 .DS_Store
 Thumbs.db

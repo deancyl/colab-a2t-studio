@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import threading
@@ -16,13 +15,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from ...core.bridge_adapter import BridgeAdapterError
     from ...core.storage_utils import atomic_write_json, safe_read_json
     from .engine_bridge import A2TEngineBridge, plan_hardware_route, render_export_content
+    from .runtime_provisioner import _classify_gpu_provision_error, provision_account_runtime
 except (ImportError, ValueError):
-    from core.bridge_adapter import BridgeAdapterError  # type: ignore
     from core.storage_utils import atomic_write_json, safe_read_json  # type: ignore
     from modules.a2t.engine_bridge import A2TEngineBridge, plan_hardware_route, render_export_content  # type: ignore
+    from modules.a2t.runtime_provisioner import _classify_gpu_provision_error, provision_account_runtime  # type: ignore
 
 
 ACTIVE_JOB_STATUSES = frozenset({"queued", "preparing", "provisioning", "waiting_gpu", "uploading", "transcribing", "downloading"})
@@ -45,60 +44,6 @@ def _safe_filename(name: str, fallback: str = "audio") -> str:
     base = Path(name or fallback).name
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base).strip(" .")
     return cleaned or fallback
-
-
-def _classify_gpu_provision_error(msg: str, code: str = "") -> Tuple[str, str]:
-    """Classify GPU allocation errors: only true out-of-stock/capacity errors enter waiting_gpu."""
-    low = f"{code} {msg}".lower()
-    if any(tok in low for tok in ("412", "too many", "too_many_assignments", "too_many_active_runtimes")):
-        return (
-            "too_many_runtimes",
-            "账号活跃运行时已达上限（HTTP 412）：请先在 Colab 网页端断开不用的运行时，或停止本机其它任务后重试。",
-        )
-    if any(tok in low for tok in ("401", "need_auth", "unauthorized", "invalid_grant", "unauthenticated", "re-authenticate")):
-        return (
-            "auth",
-            "账号登录授权已失效：请重新登录该 Colab 账号后再试。",
-        )
-    if any(
-        tok in low
-        for tok in (
-            "quota",
-            "usage limit",
-            "gpu_ineligible",
-            "ineligible",
-            "denylisted",
-            "permission_denied",
-            "insufficient",
-        )
-    ):
-        return (
-            "quota_or_ineligible",
-            "账号额度已用尽或当前规格不可用：请切换其它账号、等待额度恢复或改用免费 CPU。",
-        )
-    if any(
-        tok in low
-        for tok in (
-            "503",
-            "502",
-            "504",
-            "429",
-            "service unavailable",
-            "no_runtimes",
-            "no runtime",
-            "no gpu",
-            "capacity",
-            "cannot connect to gpu backend",
-            "cannot assign",
-            "resource_exhausted",
-            "resource exhausted",
-            "rate_limit",
-            "rate limit",
-            "temporarily unavailable",
-        )
-    ):
-        return ("out_of_stock", "")
-    return ("other", "")
 
 
 def _is_retryable_gpu_error(msg: str, code: str = "") -> bool:
@@ -149,6 +94,8 @@ class A2TJobManager:
         self.default_session_name = default_session_name or "asr-studio-task"
         self.poll_interval_sec = max(1.5, float(poll_interval_sec or 3.5))
         self.pro_post_idle_stop_sec = max(0.0, float(pro_post_idle_stop_sec or 180.0))
+        self.max_poll_sec_override: Optional[float] = None
+        self.poll_max_consecutive_errors: int = 10
 
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
@@ -607,203 +554,333 @@ class A2TJobManager:
         wait_gpu_max_minutes: float = 30.0,
         wait_gpu_fallback_cpu: bool = True,
     ) -> Tuple[str, Optional[str], str]:
-        """Try candidate accounts & hardware fallback chain with optional low-frequency GPU sniping queue."""
-        gpu_targets = [h for h in fallback_chain if h is not None]
-        allow_cpu = any(h is None for h in fallback_chain)
-        last_err = "未能分配到可用 Colab 运行时"
-        hard_failed_accounts: set[str] = set()
+        """Delegate runtime provisioning to runtime_provisioner module."""
+        return provision_account_runtime(
+            adapter=self.adapter,
+            job_id=job_id,
+            candidate_accounts=candidate_accounts,
+            fallback_chain=fallback_chain,
+            session_name=session_name,
+            cancel_ev=cancel_ev,
+            fallback_cpu_ev=fallback_cpu_ev,
+            retry_now_ev=self._retry_now_events.get(job_id),
+            mode=mode,
+            wait_gpu_enabled=wait_gpu_enabled,
+            wait_gpu_interval_sec=wait_gpu_interval_sec,
+            wait_gpu_max_minutes=wait_gpu_max_minutes,
+            wait_gpu_fallback_cpu=wait_gpu_fallback_cpu,
+            log_cb=self._append_log,
+            update_job_cb=self._update_job,
+            cancel_pro_idle_stop_cb=self._cancel_pro_idle_stop,
+        )
 
-        retry_now_ev = self._retry_now_events.get(job_id)
-        probe_fn = getattr(self.adapter, "probe_account_eligibility", None)
-        adopt_fn = getattr(self.adapter, "adopt_runtime", None)
+    def _upload_shard_inputs(
+        self,
+        *,
+        job_id: str,
+        shard_idx: int,
+        shard_files: Sequence[Dict[str, Any]],
+        account: str,
+        session_name: str,
+        hw_label: str,
+        funasr_script: Path,
+        jdir: Path,
+        remote_in_dir: str,
+        remote_script: str,
+    ) -> str:
+        """Upload engine script and single/zipped media inputs; return remote_input path."""
+        self._update_job(job_id, status="uploading", stage_label=f"上传音频与引擎至 [{account}] ({hw_label})...")
+        self.adapter.upload_file(
+            account=account,
+            session_name=session_name,
+            local_path=str(funasr_script),
+            remote_path=remote_script,
+        )
 
-        def _try_once(hw: Optional[str], sess: str) -> Tuple[Optional[Tuple[str, Optional[str], str]], bool, str]:
-            hw_label = hw or "CPU"
-            saw_retryable = False
-            local_err = last_err
-            for acc in candidate_accounts:
-                if acc in hard_failed_accounts:
-                    continue
-                if cancel_ev.is_set():
-                    raise RuntimeError("任务已取消")
-                if fallback_cpu_ev and fallback_cpu_ev.is_set() and hw is not None:
-                    return None, False, "用户手动切换免费 CPU"
-                self._cancel_pro_idle_stop(acc, sess)
+        # Single file uploads directly; multiple files pack into a single .zip for 1-RTT upload
+        if len(shard_files) == 1:
+            src_p = Path(str(shard_files[0]["path"]))
+            remote_input = f"{remote_in_dir}/{_safe_filename(src_p.name)}"
+            self._append_log(job_id, f"📤 上传文件 [{src_p.name}] -> {account}:{remote_input}")
+            self.adapter.upload_file(
+                account=account,
+                session_name=session_name,
+                local_path=str(src_p),
+                remote_path=remote_input,
+            )
+            return remote_input
 
-                # Pre-flight eligibility probe & adopt existing runtime before creating a new one
-                if hw is not None and callable(probe_fn):
-                    try:
-                        probe = probe_fn(acc, gpu=hw)
-                    except Exception:
-                        probe = None
-                    if isinstance(probe, dict) and probe.get("ok"):
-                        if probe.get("gpu_eligible") is False:
-                            self._append_log(job_id, f"⏭️ 账号 [{acc}] 当前无 {hw_label} 资格（ccu-info 预检），跳过。")
-                            local_err = f"{acc} ({hw_label}): 账号当前无 {hw_label} 资格"
-                            continue
-                        if int(probe.get("assignments_count") or 0) > 0 and callable(adopt_fn):
-                            try:
-                                adopted = adopt_fn(account=acc, session_name=sess, gpu=hw)
-                            except Exception:
-                                adopted = None
-                            if isinstance(adopted, dict) and adopted.get("adopted"):
-                                actual_hw = adopted.get("hardware") or adopted.get("gpu") or hw
-                                actual_label = str(actual_hw or "CPU").upper()
-                                adopted_sess = str(adopted.get("session_name") or sess).strip() or sess
-                                norm_gpu = None if actual_label in {"", "CPU", "NONE"} else actual_label
-                                self._append_log(job_id, f"♻️ 已自动领养账号 [{acc}] 现有 {actual_label} 运行时（{adopted_sess}），免排队不撞 412。")
-                                return (acc, norm_gpu, adopted_sess), False, ""
+        bundle_zip = jdir / f"bundle_s{shard_idx}.zip"
+        with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            seen_names: set[str] = set()
+            for idx, item in enumerate(shard_files):
+                src_p = Path(str(item["path"]))
+                arc = _safe_filename(src_p.name)
+                if arc in seen_names:
+                    arc = f"{idx:02d}_{arc}"
+                seen_names.add(arc)
+                zf.write(src_p, arcname=arc)
+        remote_input = f"{remote_in_dir}/inputs.zip"
+        self._append_log(job_id, f"📦 已打包 {len(shard_files)} 个文件为 inputs.zip，正在上传至 [{account}]...")
+        self.adapter.upload_file(
+            account=account,
+            session_name=session_name,
+            local_path=str(bundle_zip),
+            remote_path=remote_input,
+        )
+        try:
+            bundle_zip.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return remote_input
 
-                self._append_log(job_id, f"🔌 正在为账号 [{acc}] 分配 {hw_label} 运行时（会话 {sess}）...")
-                if mode == "pro":
-                    self._update_job(job_id, pending_pro_runtime={"account": acc, "session_name": sess, "hardware": hw_label})
-                try:
-                    res = self.adapter.create_runtime(
-                        account=acc,
-                        session_name=sess,
-                        gpu=hw,
-                        high_mem=False,
-                    )
-                    if mode == "pro":
-                        self._update_job(job_id, pending_pro_runtime=None)
-                    if isinstance(res, dict) and res.get("ok") is False:
-                        raise BridgeAdapterError(str(res.get("error") or "create_runtime failed"))
-                    actual_gpu = res.get("gpu") if isinstance(res, dict) else hw
-                    actual_label = str(actual_gpu or "CPU").upper()
-                    reused = bool(isinstance(res, dict) and res.get("reused"))
-                    self._append_log(
-                        job_id,
-                        f"✅ 账号 [{acc}] {actual_label} 运行时已就绪{'（复用热机）' if reused else ''}。",
-                    )
-                    return (acc, (str(actual_gpu).upper() if actual_gpu else None), sess), False, ""
-                except Exception as exc:
-                    if mode == "pro":
-                        self._update_job(job_id, pending_pro_runtime=None)
-                    err_str = str(exc)
-                    if hw is not None and callable(adopt_fn) and any(
-                        tok in err_str.lower() for tok in ("timeout", "timed out", "502", "503", "504")
-                    ):
-                        try:
-                            adopted = adopt_fn(account=acc, session_name=sess, gpu=hw)
-                        except Exception:
-                            adopted = None
-                        if isinstance(adopted, dict) and adopted.get("adopted"):
-                            actual_hw = adopted.get("hardware") or adopted.get("gpu") or hw
-                            actual_label = str(actual_hw or "CPU").upper()
-                            adopted_sess = str(adopted.get("session_name") or sess).strip() or sess
-                            norm_gpu = None if actual_label in {"", "CPU", "NONE"} else actual_label
-                            self._append_log(job_id, f"♻️ 分配请求超时后已成功领养账号 [{acc}] 云端实例（{adopted_sess}）。")
-                            return (acc, norm_gpu, adopted_sess), False, ""
-                    err_kind, zh_hint = _classify_gpu_provision_error(err_str, getattr(exc, "code", ""))
-                    if err_kind == "out_of_stock":
-                        local_err = f"{acc} ({hw_label}): {exc}"
-                        saw_retryable = True
-                        self._append_log(job_id, f"⚠️ 账号 [{acc}] {hw_label} 暂时无空闲算力（{exc}）")
-                        continue
-                    if err_kind in {"too_many_runtimes", "auth"}:
-                        hard_failed_accounts.add(acc)
-                    if err_kind == "too_many_runtimes":
-                        self._update_job(
-                            job_id,
-                            conflict_412={
-                                "account": acc,
-                                "hardware": hw_label,
-                                "colab_url": "https://colab.research.google.com/",
-                                "message": zh_hint,
-                            },
-                        )
-                    if zh_hint:
-                        local_err = f"{acc} ({hw_label}): {zh_hint}（原始信息：{exc}）"
-                        self._append_log(job_id, f"❌ 账号 [{acc}] {hw_label} 快速中止（不盲等）：{zh_hint}")
-                    else:
-                        local_err = f"{acc} ({hw_label}): {exc}"
-                        self._append_log(job_id, f"❌ 账号 [{acc}] {hw_label} 分配失败：{exc}")
-            return None, saw_retryable, local_err
+    def _poll_remote_transcribe(
+        self,
+        *,
+        job_id: str,
+        shard_idx: int,
+        total_shards: int,
+        shard_files: Sequence[Dict[str, Any]],
+        account: str,
+        session_name: str,
+        hw_label: str,
+        remote_input: str,
+        remote_out_dir: str,
+        remote_script: str,
+        use_spk: bool,
+        hotwords: Sequence[str],
+        cancel_ev: threading.Event,
+    ) -> None:
+        """Start detached FunASR transcription on Colab and poll until completion with timeout/circuit-breaker."""
+        self._update_job(job_id, status="transcribing", stage_label=f"云端 FunASR 转写中 ({account} · {hw_label})...")
+        hotwords_str = " ".join(hotwords)
+        start_code = (
+            "import os, subprocess, sys\n"
+            f"os.makedirs({remote_out_dir!r}, exist_ok=True)\n"
+            "env = dict(os.environ)\n"
+            "env['ASR_MODE'] = 'transcribe_start'\n"
+            f"env['ASR_INPUT'] = {remote_input!r}\n"
+            f"env['ASR_OUT_DIR'] = {remote_out_dir!r}\n"
+            f"env['ASR_USE_SPK'] = {'1' if use_spk else '0'!r}\n"
+            f"env['ASR_HOTWORDS'] = {hotwords_str!r}\n"
+            "env['ASR_AUTO_INSTALL'] = '1'\n"
+            f"p = subprocess.run([sys.executable, {remote_script!r}], env=env, capture_output=True, text=True, timeout=150)\n"
+            "print(p.stdout)\n"
+            "if p.returncode != 0:\n"
+            "    print(p.stderr, file=sys.stderr)\n"
+            "    raise SystemExit(p.returncode)\n"
+        )
+        start_res = self.adapter.exec_code(
+            account=account,
+            session_name=session_name,
+            code=start_code,
+            timeout_sec=180.0,
+            auto_create=False,
+        )
+        if isinstance(start_res, dict) and start_res.get("ok") is False:
+            raise RuntimeError(f"云端启动转写失败: {start_res.get('error') or start_res.get('stderr')}")
+        self._append_log(job_id, f"🚀 云端后台转写进程已启动（{account} · {hw_label}），开始实时观测进度与 ETA...")
 
-        # Phase 1: Try GPU targets (with optional low-frequency waiting_gpu queue on 503/capacity)
-        if gpu_targets:
-            primary_label = gpu_targets[0]
-            max_wait_sec = max(0.5, float(wait_gpu_max_minutes or 30.0) * 60.0)
-            interval_sec = max(0.05, float(wait_gpu_interval_sec or 60.0))
-            wait_started = time.monotonic()
-            attempt = 0
+        status_code = (
+            "import json, os, subprocess, sys\n"
+            "env = dict(os.environ)\n"
+            "env['ASR_MODE'] = 'transcribe_status'\n"
+            f"env['ASR_OUT_DIR'] = {remote_out_dir!r}\n"
+            f"p = subprocess.run([sys.executable, {remote_script!r}], env=env, capture_output=True, text=True, timeout=45)\n"
+            "print(p.stdout.strip())\n"
+        )
+        shard_total_dur = sum(max(0.0, float(f.get("duration_sec") or 0.0)) for f in shard_files)
+        if self.max_poll_sec_override is not None:
+            max_poll_sec = max(0.05, float(self.max_poll_sec_override))
+        else:
+            dur_mult = 6.0 if hw_label == "CPU" else 3.0
+            max_poll_sec = max(3600.0, shard_total_dur * dur_mult + 1200.0)
+        poll_started = time.monotonic()
+        max_consec_err = max(2, int(self.poll_max_consecutive_errors))
+        consecutive_rpc_err = 0
+        consecutive_empty = 0
+        last_stage_msg = ""
 
-            while True:
-                attempt += 1
-                any_retryable = False
-                for hw in gpu_targets:
-                    got, retryable, err_txt = _try_once(hw, session_name)
-                    if got is not None:
-                        return got
-                    if err_txt:
-                        last_err = err_txt
-                    any_retryable = any_retryable or retryable
-                    if fallback_cpu_ev and fallback_cpu_ev.is_set():
-                        break
-
-                if cancel_ev.is_set():
-                    raise RuntimeError("任务已取消")
-                if fallback_cpu_ev and fallback_cpu_ev.is_set():
-                    break
-                if (not wait_gpu_enabled) or (not any_retryable):
-                    break
-
-                elapsed = time.monotonic() - wait_started
-                if elapsed >= max_wait_sec:
-                    self._append_log(
-                        job_id,
-                        f"⏱️ 排队等待 {primary_label} 已达上限（{wait_gpu_max_minutes:g} 分钟），共尝试 {attempt} 次仍无空闲卡。",
-                    )
-                    break
-
-                elapsed_min = elapsed / 60.0
-                stage_msg = (
-                    f"没有空闲的 {primary_label}，正在低频排队（第 {attempt} 次询问 · "
-                    f"已等 {elapsed_min:.1f}/{wait_gpu_max_minutes:g} 分钟，不耗算力）"
+        while True:
+            if cancel_ev.is_set():
+                raise RuntimeError("任务已取消")
+            if (time.monotonic() - poll_started) >= max_poll_sec:
+                raise RuntimeError(
+                    f"云端转写状态轮询已超过最大允许时长（{int(max_poll_sec)}s），已触发超时保护并释放算力。"
                 )
-                self._update_job(
+            time.sleep(self.poll_interval_sec)
+            if cancel_ev.is_set():
+                raise RuntimeError("任务已取消")
+
+            try:
+                st_res = self.adapter.exec_code(
+                    account=account,
+                    session_name=session_name,
+                    code=status_code,
+                    timeout_sec=60.0,
+                    auto_create=False,
+                )
+            except Exception as exc:
+                consecutive_rpc_err += 1
+                self._append_log(
                     job_id,
-                    status="waiting_gpu",
-                    stage_label=stage_msg,
-                    wait_attempt=attempt,
-                    wait_elapsed_sec=round(elapsed, 1),
-                    wait_max_sec=round(max_wait_sec, 1),
+                    f"⚠️ 轮询状态 RPC 异常（连续 {consecutive_rpc_err}/{max_consec_err} 次）：{exc}",
                 )
-                if attempt == 1:
-                    self._append_log(
-                        job_id,
-                        f"🕒 没有空闲的 {primary_label}，已进入后台低频排队（约每 {interval_sec:g}s 询问一次，上限 {wait_gpu_max_minutes:g} 分钟，等待期间不分配机器不烧算力；可随时取消或切换 CPU）。",
+                if consecutive_rpc_err >= max_consec_err:
+                    raise RuntimeError(f"云端状态轮询连续 {consecutive_rpc_err} 次异常，已熔断止损：{exc}") from exc
+                continue
+
+            if isinstance(st_res, dict) and st_res.get("ok") is False:
+                consecutive_rpc_err += 1
+                err_txt = str(st_res.get("error") or st_res.get("stderr") or "exec_code failed")
+                self._append_log(
+                    job_id,
+                    f"⚠️ 轮询状态返回失败（连续 {consecutive_rpc_err}/{max_consec_err} 次）：{err_txt}",
+                )
+                if consecutive_rpc_err >= max_consec_err:
+                    raise RuntimeError(f"云端状态轮询连续 {consecutive_rpc_err} 次失败，已熔断止损：{err_txt}")
+                continue
+
+            consecutive_rpc_err = 0
+            stdout = str((st_res or {}).get("stdout") or "").strip()
+            payload: Dict[str, Any] = {}
+            for line in reversed(stdout.splitlines()):
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        payload = json.loads(s)
+                        break
+                    except Exception:
+                        continue
+
+            if not payload:
+                consecutive_empty += 1
+                if consecutive_empty >= max_consec_err:
+                    raise RuntimeError(
+                        f"云端转写状态连续 {consecutive_empty} 次返回空响应，判定远端进程异常，已熔断并释放算力。"
                     )
+                continue
+            consecutive_empty = 0
 
-                # Interruptible sleep so cancel, retry-now, or fallback-cpu responds immediately
-                sleep_deadline = min(time.monotonic() + interval_sec, wait_started + max_wait_sec)
-                while time.monotonic() < sleep_deadline:
-                    if cancel_ev.is_set():
-                        raise RuntimeError("任务已取消")
-                    if fallback_cpu_ev and fallback_cpu_ev.is_set():
-                        break
-                    if retry_now_ev and retry_now_ev.is_set():
-                        retry_now_ev.clear()
-                        break
-                    step = min(0.25, max(0.01, sleep_deadline - time.monotonic()))
-                    time.sleep(step)
-                if fallback_cpu_ev and fallback_cpu_ev.is_set():
+            st = str(payload.get("status") or "").lower()
+            stage = str(payload.get("stage") or st or "running")
+            eta = payload.get("eta_sec")
+            comp = int(payload.get("completed_files") or 0)
+            tot = max(1, int(payload.get("total_files") or len(shard_files)))
+            curr = str(payload.get("current_file") or "")
+            pct = min(96.0, round((comp / tot) * 85.0 + 10.0, 1)) if tot > 0 else 15.0
+
+            label = f"[{account} · {hw_label}] {stage}"
+            if curr:
+                label += f" · {curr}"
+            if eta is not None:
+                try:
+                    label += f" (剩余约 {int(float(eta))}s)"
+                except (TypeError, ValueError):
+                    pass
+
+            self._update_shard_progress(
+                job_id,
+                shard_idx,
+                pct,
+                total_shards=total_shards,
+                stage_label=label,
+                eta_sec=float(eta) if eta is not None else None,
+            )
+            if label != last_stage_msg:
+                self._append_log(job_id, f"📊 {label}")
+                last_stage_msg = label
+
+            if st in {"done", "completed"}:
+                return
+            if st in {"failed", "error"}:
+                tail = payload.get("tail") or []
+                detail = str(payload.get("error") or (tail[-1] if tail else "云端转写异常退出"))
+                raise RuntimeError(detail)
+
+    def _collect_and_export_results(
+        self,
+        *,
+        job_id: str,
+        shard_idx: int,
+        shard_files: Sequence[Dict[str, Any]],
+        account: str,
+        session_name: str,
+        hw_label: str,
+        remote_out_dir: str,
+        out_dir: Path,
+    ) -> List[Dict[str, Any]]:
+        """Download remote transcript.json artifacts and pre-materialize TXT/SRT exports."""
+        self._update_job(job_id, status="downloading", stage_label=f"正在拉取 [{account}] 转写产物...")
+        collect_code = (
+            "import json, pathlib\n"
+            f"root = pathlib.Path({remote_out_dir!r})\n"
+            "items = []\n"
+            "for jf in sorted(root.rglob('transcript.json')):\n"
+            "    items.append({'rel': str(jf.relative_to(root)), 'abs': str(jf), 'stem': jf.parent.name})\n"
+            "print(json.dumps(items, ensure_ascii=False))\n"
+        )
+        col_res = self.adapter.exec_code(
+            account=account,
+            session_name=session_name,
+            code=collect_code,
+            timeout_sec=60.0,
+            auto_create=False,
+        )
+        col_out = str((col_res or {}).get("stdout") or "").strip()
+        remote_items: List[Dict[str, Any]] = []
+        for line in reversed(col_out.splitlines()):
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                try:
+                    remote_items = json.loads(s)
                     break
+                except Exception:
+                    continue
 
-        # Phase 2: CPU execution (either directly requested, user clicked fallback-cpu, or Free timeout auto-fallback)
-        user_forced_cpu = bool(fallback_cpu_ev and fallback_cpu_ev.is_set() and mode == "free")
-        if allow_cpu and (not gpu_targets or user_forced_cpu or (mode == "free" and wait_gpu_fallback_cpu)):
-            cpu_sess = session_name if session_name.startswith("asr-cpu-task") else "asr-cpu-task"
-            if gpu_targets:
-                self._update_job(job_id, status="provisioning", stage_label="正在切换至免费 CPU 运行时...")
-                self._append_log(job_id, "🔄 切换至免费 CPU (asr-cpu-task) 继续执行转写...")
-            got, _, err_txt = _try_once(None, cpu_sess)
-            if got is not None:
-                return got
-            if err_txt:
-                last_err = err_txt
+        shard_results: List[Dict[str, Any]] = []
+        src_by_stem = {Path(str(f["path"])).stem: f for f in shard_files}
+        for r_idx, r_item in enumerate(remote_items):
+            stem = _safe_filename(str(r_item.get("stem") or f"item_{r_idx}"))
+            local_item_dir = out_dir / f"s{shard_idx}_{stem}"
+            local_item_dir.mkdir(parents=True, exist_ok=True)
+            local_json = local_item_dir / "transcript.json"
+            self.adapter.download_file(
+                account=account,
+                session_name=session_name,
+                remote_path=str(r_item["abs"]),
+                local_path=str(local_json),
+            )
+            tdata = safe_read_json(local_json) or {}
+            matched_src = src_by_stem.get(stem) or (shard_files[0] if len(shard_files) == 1 else {})
+            segments = tdata.get("segments") if isinstance(tdata.get("segments"), list) else []
+            speakers = sorted({str(s.get("speaker") or "").strip() for s in segments if isinstance(s, dict) and s.get("speaker")})
+            for ext_fmt in ("txt", "srt"):
+                txt_content, _, ext = render_export_content(
+                    fmt=ext_fmt,
+                    title=str(matched_src.get("name") or stem),
+                    segments=segments,
+                    full_text=str(tdata.get("text") or tdata.get("full_text") or ""),
+                    metadata={"duration_sec": tdata.get("duration_sec") or matched_src.get("duration_sec"), "hardware": hw_label},
+                )
+                (local_item_dir / f"{stem}{ext}").write_text(txt_content, encoding="utf-8")
 
-        raise RuntimeError(last_err)
+            file_key = f"s{shard_idx}_{stem}"
+            shard_results.append({
+                "file_key": file_key,
+                "title": str(matched_src.get("name") or stem),
+                "source_path": str(matched_src.get("path") or ""),
+                "source_index": matched_src.get("index"),
+                "is_video": bool(matched_src.get("is_video", False)),
+                "account": account,
+                "hardware": hw_label,
+                "duration_sec": float(tdata.get("duration_sec") or matched_src.get("duration_sec") or 0.0),
+                "segment_count": len(segments),
+                "speakers": speakers,
+                "transcript_json": str(local_json),
+                "output_dir": str(local_item_dir),
+            })
+        return shard_results
 
     def _run_shard_worker(
         self,
@@ -861,224 +938,47 @@ class A2TJobManager:
         worker_succeeded = False
 
         try:
-            self._update_job(job_id, status="uploading", stage_label=f"上传音频与引擎至 [{account}] ({hw_label})...")
-            self.adapter.upload_file(
+            remote_input = self._upload_shard_inputs(
+                job_id=job_id,
+                shard_idx=shard_idx,
+                shard_files=shard_files,
                 account=account,
                 session_name=session_name,
-                local_path=str(funasr_script),
-                remote_path=remote_script,
+                hw_label=hw_label,
+                funasr_script=funasr_script,
+                jdir=jdir,
+                remote_in_dir=remote_in_dir,
+                remote_script=remote_script,
             )
-
-            # Single file uploads directly; multiple files pack into a single .zip for 1-RTT upload
-            if len(shard_files) == 1:
-                src_p = Path(str(shard_files[0]["path"]))
-                remote_input = f"{remote_in_dir}/{_safe_filename(src_p.name)}"
-                self._append_log(job_id, f"📤 上传文件 [{src_p.name}] -> {account}:{remote_input}")
-                self.adapter.upload_file(
-                    account=account,
-                    session_name=session_name,
-                    local_path=str(src_p),
-                    remote_path=remote_input,
-                )
-            else:
-                bundle_zip = jdir / f"bundle_s{shard_idx}.zip"
-                with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_STORED) as zf:
-                    seen_names: set[str] = set()
-                    for idx, item in enumerate(shard_files):
-                        src_p = Path(str(item["path"]))
-                        arc = _safe_filename(src_p.name)
-                        if arc in seen_names:
-                            arc = f"{idx:02d}_{arc}"
-                        seen_names.add(arc)
-                        zf.write(src_p, arcname=arc)
-                remote_input = f"{remote_in_dir}/inputs.zip"
-                self._append_log(job_id, f"📦 已打包 {len(shard_files)} 个文件为 inputs.zip，正在上传至 [{account}]...")
-                self.adapter.upload_file(
-                    account=account,
-                    session_name=session_name,
-                    local_path=str(bundle_zip),
-                    remote_path=remote_input,
-                )
-                try:
-                    bundle_zip.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
             if cancel_ev.is_set():
                 raise RuntimeError("任务已取消")
 
-            self._update_job(job_id, status="transcribing", stage_label=f"云端 FunASR 转写中 ({account} · {hw_label})...")
-            hotwords_str = " ".join(hotwords)
-            start_code = (
-                "import os, subprocess, sys\n"
-                f"os.makedirs({remote_out_dir!r}, exist_ok=True)\n"
-                "env = dict(os.environ)\n"
-                "env['ASR_MODE'] = 'transcribe_start'\n"
-                f"env['ASR_INPUT'] = {remote_input!r}\n"
-                f"env['ASR_OUT_DIR'] = {remote_out_dir!r}\n"
-                f"env['ASR_USE_SPK'] = {'1' if use_spk else '0'!r}\n"
-                f"env['ASR_HOTWORDS'] = {hotwords_str!r}\n"
-                "env['ASR_AUTO_INSTALL'] = '1'\n"
-                f"p = subprocess.run([sys.executable, {remote_script!r}], env=env, capture_output=True, text=True)\n"
-                "print(p.stdout)\n"
-                "if p.returncode != 0:\n"
-                "    print(p.stderr, file=sys.stderr)\n"
-                "    raise SystemExit(p.returncode)\n"
-            )
-            start_res = self.adapter.exec_code(
+            self._poll_remote_transcribe(
+                job_id=job_id,
+                shard_idx=shard_idx,
+                total_shards=total_shards,
+                shard_files=shard_files,
                 account=account,
                 session_name=session_name,
-                code=start_code,
-                timeout_sec=180.0,
-                auto_create=False,
+                hw_label=hw_label,
+                remote_input=remote_input,
+                remote_out_dir=remote_out_dir,
+                remote_script=remote_script,
+                use_spk=use_spk,
+                hotwords=hotwords,
+                cancel_ev=cancel_ev,
             )
-            if isinstance(start_res, dict) and start_res.get("ok") is False:
-                raise RuntimeError(f"云端启动转写失败: {start_res.get('error') or start_res.get('stderr')}")
-            self._append_log(job_id, f"🚀 云端后台转写进程已启动（{account} · {hw_label}），开始实时观测进度与 ETA...")
 
-            # Poll transcribe_status until done / failed / cancelled
-            status_code = (
-                "import json, os, subprocess, sys\n"
-                "env = dict(os.environ)\n"
-                "env['ASR_MODE'] = 'transcribe_status'\n"
-                f"env['ASR_OUT_DIR'] = {remote_out_dir!r}\n"
-                f"p = subprocess.run([sys.executable, {remote_script!r}], env=env, capture_output=True, text=True)\n"
-                "print(p.stdout.strip())\n"
-            )
-            last_stage_msg = ""
-            while True:
-                if cancel_ev.is_set():
-                    raise RuntimeError("任务已取消")
-                time.sleep(self.poll_interval_sec)
-                if cancel_ev.is_set():
-                    raise RuntimeError("任务已取消")
-
-                st_res = self.adapter.exec_code(
-                    account=account,
-                    session_name=session_name,
-                    code=status_code,
-                    timeout_sec=60.0,
-                    auto_create=False,
-                )
-                stdout = str((st_res or {}).get("stdout") or "").strip()
-                payload: Dict[str, Any] = {}
-                for line in reversed(stdout.splitlines()):
-                    s = line.strip()
-                    if s.startswith("{") and s.endswith("}"):
-                        try:
-                            payload = json.loads(s)
-                            break
-                        except Exception:
-                            continue
-
-                st = str(payload.get("status") or "").lower()
-                stage = str(payload.get("stage") or st or "running")
-                eta = payload.get("eta_sec")
-                comp = int(payload.get("completed_files") or 0)
-                tot = max(1, int(payload.get("total_files") or len(shard_files)))
-                curr = str(payload.get("current_file") or "")
-                pct = min(96.0, round((comp / tot) * 85.0 + 10.0, 1)) if tot > 0 else 15.0
-
-                label = f"[{account} · {hw_label}] {stage}"
-                if curr:
-                    label += f" · {curr}"
-                if eta is not None:
-                    try:
-                        label += f" (剩余约 {int(float(eta))}s)"
-                    except (TypeError, ValueError):
-                        pass
-
-                self._update_shard_progress(
-                    job_id,
-                    shard_idx,
-                    pct,
-                    total_shards=total_shards,
-                    stage_label=label,
-                    eta_sec=float(eta) if eta is not None else None,
-                )
-                if label != last_stage_msg:
-                    self._append_log(job_id, f"📊 {label}")
-                    last_stage_msg = label
-
-                if st in {"done", "completed"}:
-                    break
-                if st in {"failed", "error"}:
-                    tail = payload.get("tail") or []
-                    detail = str(payload.get("error") or (tail[-1] if tail else "云端转写异常退出"))
-                    raise RuntimeError(detail)
-
-            # Collect remote transcript.json files via a lightweight summary command
-            self._update_job(job_id, status="downloading", stage_label=f"正在拉取 [{account}] 转写产物...")
-            collect_code = (
-                "import json, pathlib\n"
-                f"root = pathlib.Path({remote_out_dir!r})\n"
-                "items = []\n"
-                "for jf in sorted(root.rglob('transcript.json')):\n"
-                "    items.append({'rel': str(jf.relative_to(root)), 'abs': str(jf), 'stem': jf.parent.name})\n"
-                "print(json.dumps(items, ensure_ascii=False))\n"
-            )
-            col_res = self.adapter.exec_code(
+            shard_results = self._collect_and_export_results(
+                job_id=job_id,
+                shard_idx=shard_idx,
+                shard_files=shard_files,
                 account=account,
                 session_name=session_name,
-                code=collect_code,
-                timeout_sec=60.0,
-                auto_create=False,
+                hw_label=hw_label,
+                remote_out_dir=remote_out_dir,
+                out_dir=out_dir,
             )
-            col_out = str((col_res or {}).get("stdout") or "").strip()
-            remote_items: List[Dict[str, Any]] = []
-            for line in reversed(col_out.splitlines()):
-                s = line.strip()
-                if s.startswith("[") and s.endswith("]"):
-                    try:
-                        remote_items = json.loads(s)
-                        break
-                    except Exception:
-                        continue
-
-            shard_results: List[Dict[str, Any]] = []
-            src_by_stem = {Path(str(f["path"])).stem: f for f in shard_files}
-            for r_idx, r_item in enumerate(remote_items):
-                stem = _safe_filename(str(r_item.get("stem") or f"item_{r_idx}"))
-                local_item_dir = out_dir / f"s{shard_idx}_{stem}"
-                local_item_dir.mkdir(parents=True, exist_ok=True)
-                local_json = local_item_dir / "transcript.json"
-                self.adapter.download_file(
-                    account=account,
-                    session_name=session_name,
-                    remote_path=str(r_item["abs"]),
-                    local_path=str(local_json),
-                )
-                tdata = safe_read_json(local_json) or {}
-                matched_src = src_by_stem.get(stem) or (shard_files[0] if len(shard_files) == 1 else {})
-                segments = tdata.get("segments") if isinstance(tdata.get("segments"), list) else []
-                speakers = sorted({str(s.get("speaker") or "").strip() for s in segments if isinstance(s, dict) and s.get("speaker")})
-                # Pre-materialize default TXT & SRT locally
-                for ext_fmt in ("txt", "srt"):
-                    txt_content, _, ext = render_export_content(
-                        fmt=ext_fmt,
-                        title=str(matched_src.get("name") or stem),
-                        segments=segments,
-                        full_text=str(tdata.get("text") or tdata.get("full_text") or ""),
-                        metadata={"duration_sec": tdata.get("duration_sec") or matched_src.get("duration_sec"), "hardware": hw_label},
-                    )
-                    (local_item_dir / f"{stem}{ext}").write_text(txt_content, encoding="utf-8")
-
-                file_key = f"s{shard_idx}_{stem}"
-                shard_results.append({
-                    "file_key": file_key,
-                    "title": str(matched_src.get("name") or stem),
-                    "source_path": str(matched_src.get("path") or ""),
-                    "source_index": matched_src.get("index"),
-                    "is_video": bool(matched_src.get("is_video", False)),
-                    "account": account,
-                    "hardware": hw_label,
-                    "duration_sec": float(tdata.get("duration_sec") or matched_src.get("duration_sec") or 0.0),
-                    "segment_count": len(segments),
-                    "speakers": speakers,
-                    "transcript_json": str(local_json),
-                    "output_dir": str(local_item_dir),
-                })
-
             worker_succeeded = True
             self._update_shard_progress(job_id, shard_idx, 100.0, total_shards=total_shards)
             self._append_log(job_id, f"🎉 账号 [{account}] ({hw_label}) 完成 {len(shard_results)} 个文件转写并已落盘。")
@@ -1102,8 +1002,8 @@ class A2TJobManager:
                 try:
                     self.adapter.stop_runtime(account=account, session_name=session_name)
                     self._append_log(job_id, f"🛑 已按配置释放免费运行时 {account}/{session_name}。")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._append_log(job_id, f"⚠️ 释放免费运行时 {account}/{session_name} 失败：{exc}")
 
     def _run_job(self, job_id: str) -> None:
         job = self.get_job(job_id)

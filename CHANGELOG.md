@@ -4,6 +4,27 @@
 
 ---
 
+## v1.1.3 (2026-12-24) — 远端计费止损加固、核心底座收口与缓存安全清理
+
+本次更新面向长时运行稳定性与工程可维护性，重点补齐云端挂死自动熔断止费、统一核心底座对齐、独立安全缓存清理工具以及 `job_manager` 模块拆分（全量回归测试由 `18/18` 扩充至 `20/20` 全部通过）。
+
+### 1. Pro 计费防挂死与远端超时熔断（P0）
+- **云端转写卡死不再无限干等、也不会白烧 Pro 算力**：以前如果 Colab 远端进程僵死、网络持续闪断或状态文件损坏，本地轮询会一直死等下去，导致 Pro 机器无法自动关机止费；现在内置了“最长等待墙钟上限”和“连续异常自动熔断”，一旦触发立即停止云端实例并明确告知原因。
+  - *技术细节*：在 `src/modules/a2t/job_manager.py` 为注入远端的启动/状态查询 `subprocess.run` 分别补齐 `timeout=150` / `timeout=45`（略小于外层 `exec_code` 超时，避免远端留僵尸进程）；在状态轮询循环新增按音视频时长动态计算的 `max_poll_sec` 墙钟上限与连续 `10` 次 RPC 异常/空 payload 熔断，强制进入 `finally:` 触发 Pro `stop_runtime`；同时将免费运行时释放失败由静默 `pass` 改为写入告警日志。
+  - *回归验证*：新增 `test_v113_poll_timeout_triggers_pro_stop_runtime` 与 `test_v113_poll_consecutive_errors_circuit_breaker` 专项单测，实测即使关闭 `pro_auto_stop`，超时/熔断失败后仍强制停机止损。
+
+### 2. 核心底座对齐与安全缓存清理（P1）
+- **浏览器缓存一键瘦身，绝不动你的登录态和任务数据**：长期使用内置独立 Edge 窗口会累积几十 MB 的浏览器着色器与网页缓存，现在自带安全清理脚本，支持先预览再清理，并会在窗口仍在运行时主动拦截防误删。
+  - *技术细节*：新增 `scripts/clean-cache.ps1`（支持 `-DryRun` 预览、通过 `Win32_Process` 检测 `edge-profile` 进程占用），仅按白名单清理 `BrowserMetrics` / `Cache` / `Code Cache` / `GPUCache` / `Dawn*Cache` / `ShaderCache` / `Crashpad`，严禁触碰 `Cookies`、`Login Data`、`Local Storage`、`Preferences` 与 `data/jobs`。
+- **与 `colab-studio-core` 核心底座进一步收口**：
+  - *技术细节*：同步 `src/core/bridge_adapter.py`（补齐 `atexit` 退出回收）、`bridge_worker_cli.py`、`runtime_pool.py` 与 `src/static/core/studio_shell.js`；保留 `storage_utils.py` 的 60s 线程安全 FFmpeg 缓存与有界目录扫描，并修复 `append_bounded_log` 在小 `max_bytes` 场景下未按比例截断的边界 bug；`src/modules/a2t/router.py` 直接复用 `core.desktop_shell.detect_colab_cli_info`（消除重复实现，保留兼容别名）；`src/core/desktop_shell.py` 保持 `/api/health` 的 `buildStale` / `build_stale` / `needs_restart` 三键契约；`.gitignore` 补充 `.env` / `*.key` / `*.pem` / `credentials.json` 防误提规则。
+
+### 3. 核心调度模块解耦与代码卫生（P2）
+- **算力抢占与转写编排彻底解耦，后续迭代更稳更快**：将原本耦合在单个 1,360 行大文件中的“抢卡/领养/排队/降级 CPU”逻辑与“上传/轮询/拉取导出”逻辑清晰拆分，消除了全部 >200 行巨型函数与未使用导入。
+  - *技术细节*：新增 `src/modules/a2t/runtime_provisioner.py` 承接 `provision_account_runtime` 与 `_classify_gpu_provision_error`；`job_manager.py` 的 `_run_shard_worker` 拆分为 `_upload_shard_inputs`、`_poll_remote_transcribe`、`_collect_and_export_results` 三个职责单一方法；全库 AST 复检未使用导入为 `0`。
+
+---
+
 ## v1.1.2 (2026-12-18) — 全链路体检修复与体验顺畅度大收口
 
 本次更新基于全库端到端深度审计，一次性修复了 14 项影响日常使用顺畅度与稳定性的真实问题（包含 7 项阻断级 Bug、6 项性能/防呆改进与 1 项细节收口），并补齐 7 组自动化回归测试（全量 `18/18` 通过）。

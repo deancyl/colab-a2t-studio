@@ -150,7 +150,10 @@ def _build_local_service(bridge_home: Path) -> Any:
     return ColabService(paths, repo, token_store, config, auth_manager, router)
 
 
-def _dispatch_with_svc(svc: Any, action: str, params: Dict[str, Any]) -> Any:
+def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any:
+    if action == "__ping__":
+        return {"ok": True, "pid": os.getpid()}
+
     if action in {"create_runtime", "exec_code", "exec_file"}:
         os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(int(params.get("assign_retries", 1)))
         os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
@@ -259,6 +262,12 @@ def _dispatch_with_svc(svc: Any, action: str, params: Dict[str, Any]) -> Any:
             stop_all_for_account=bool(params.get("stop_all_for_account", False)),
         )
 
+    if action == "remove_account":
+        acct = str(params.get("account") or "").strip()
+        if not acct:
+            raise ValueError("remove_account requires account")
+        return svc.auth_manager.remove_account(acct)
+
     if action == "upload_file":
         return svc.upload_file(
             local_path=str(params["local_path"]),
@@ -316,12 +325,6 @@ def _dispatch_with_svc(svc: Any, action: str, params: Dict[str, Any]) -> Any:
             label=params.get("label") or None,
         )
 
-    if action == "remove_account":
-        acct = str(params.get("account") or "").strip()
-        if not acct:
-            raise ValueError("remove_account requires account")
-        return svc.auth_manager.remove_account(acct)
-
     if action == "probe_account_eligibility":
         from pydantic import BaseModel, ConfigDict
 
@@ -356,59 +359,59 @@ def _dispatch_with_svc(svc: Any, action: str, params: Dict[str, Any]) -> Any:
 def _dispatch(action: str, params: Dict[str, Any]) -> Any:
     bridge_home = _setup_sys_path()
     svc = _build_local_service(bridge_home)
-    return _dispatch_with_svc(svc, action, params)
+    return _dispatch_with_service(svc, action, params)
 
 
 def _serve_forever() -> int:
-    """Long-lived NDJSON RPC loop isolating real protocol stdout via os.dup(1)."""
+    """Persistent NDJSON RPC loop keeping ColabService & imports warm across calls."""
     proto_fd = os.dup(1)
-    proto_out = os.fdopen(proto_fd, "wb", buffering=0)
-    try:
-        devnull_fd = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull_fd, 1)
-        os.close(devnull_fd)
-    except Exception:
-        pass
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    # Redirect any stray library print() away from protocol stdout
     sys.stdout = sys.stderr
 
-    def _emit(payload: Dict[str, Any]) -> None:
-        raw_out = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        proto_out.write(raw_out)
-        proto_out.flush()
+    svc: Any = None
 
-    svc = None
+    def _get_service() -> Any:
+        nonlocal svc
+        if svc is None:
+            bridge_home = _setup_sys_path()
+            svc = _build_local_service(bridge_home)
+        return svc
+
     try:
-        for raw_line in sys.stdin.buffer:
-            line = raw_line.decode("utf-8-sig", errors="replace").strip()
+        for raw_bytes in sys.stdin.buffer:
+            line = raw_bytes.decode("utf-8-sig", errors="replace").strip()
             if not line:
                 continue
-            req_id = None
+            req_id: Any = None
             try:
                 req = json.loads(line)
                 req_id = req.get("id")
                 action = str(req.get("action") or "").strip()
-                if action == "__shutdown__":
-                    _emit({"id": req_id, "ok": True, "data": {"bye": True}})
-                    return 0
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
-                if svc is None:
-                    bridge_home = _setup_sys_path()
-                    svc = _build_local_service(bridge_home)
-                data = _dispatch_with_svc(svc, action, params)
-                _emit({"id": req_id, "ok": True, "data": data})
+                if action == "__shutdown__":
+                    proto_out.write(json.dumps({"id": req_id, "ok": True, "data": {"shutdown": True}}, ensure_ascii=False) + "\n")
+                    proto_out.flush()
+                    return 0
+                if action == "__ping__":
+                    data: Any = {"ok": True, "pid": os.getpid()}
+                else:
+                    data = _dispatch_with_service(_get_service(), action, params)
+                resp = {"id": req_id, "ok": True, "data": data}
             except Exception as exc:
                 code = getattr(exc, "code", type(exc).__name__)
                 details = getattr(exc, "details", None)
-                payload: Dict[str, Any] = {"id": req_id, "ok": False, "error": str(exc), "code": str(code)}
+                resp = {"id": req_id, "ok": False, "error": str(exc), "code": str(code)}
                 if details is not None:
-                    payload["details"] = details
-                _emit(payload)
+                    resp["details"] = details
+            proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            proto_out.flush()
+        return 0
     finally:
         try:
             proto_out.close()
         except Exception:
             pass
-    return 0
 
 
 def main() -> int:

@@ -6,13 +6,16 @@ import argparse
 import contextlib
 import ctypes
 import hashlib
+import importlib.metadata
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -20,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -29,10 +32,67 @@ from fastapi.staticfiles import StaticFiles
 
 try:
     from .bridge_adapter import BridgeAdapterError
-    from .storage_utils import atomic_write_json, find_ffmpeg_binaries, safe_read_json
+    from .storage_utils import append_bounded_log, atomic_write_json, find_ffmpeg_binaries, safe_read_json
 except (ImportError, ValueError):
     from core.bridge_adapter import BridgeAdapterError  # type: ignore
-    from core.storage_utils import atomic_write_json, find_ffmpeg_binaries, safe_read_json  # type: ignore
+    from core.storage_utils import append_bounded_log, atomic_write_json, find_ffmpeg_binaries, safe_read_json  # type: ignore
+
+
+MIN_COLAB_CLI_VERSION = (0, 8, 1)
+
+
+def _parse_ver_tuple(ver: str) -> Tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:3]]
+    return tuple(nums) if nums else (0, 0, 0)
+
+
+def detect_colab_cli_info(adapter: Any) -> Dict[str, Any]:
+    """Read installed google-colab-cli version from local or sibling bridge .venv with zero subprocess cost."""
+    ver = ""
+    try:
+        ver = importlib.metadata.version("google-colab-cli")
+    except Exception:
+        pass
+    if not ver and hasattr(adapter, "resolve_runtime_paths"):
+        with contextlib.suppress(Exception):
+            resolved = adapter.resolve_runtime_paths()
+            candidates: List[Path] = []
+            py_exe = Path(str((resolved or {}).get("python") or ""))
+            if py_exe.is_file():
+                candidates.append(py_exe.parent.parent / "Lib" / "site-packages")
+            home_dir = str((resolved or {}).get("home_dir") or "").strip()
+            if home_dir:
+                candidates.append(Path(home_dir) / ".venv" / "Lib" / "site-packages")
+            for sp in candidates:
+                if sp.is_dir():
+                    for d in sorted(sp.glob("google_colab_cli-*.dist-info"), reverse=True):
+                        m = re.search(r"google_colab_cli-([0-9][0-9A-Za-z._-]*)\.dist-info$", d.name)
+                        if m:
+                            ver = m.group(1)
+                            break
+                if ver:
+                    break
+    outdated = bool(ver and _parse_ver_tuple(ver) < MIN_COLAB_CLI_VERSION)
+    return {
+        "colab_cli_version": ver or "unknown",
+        "colab_cli_min_version": "0.8.1",
+        "colab_cli_outdated": outdated,
+    }
+
+
+def ensure_valid_stdio(logs_dir: Path) -> None:
+    """Protect pythonw.exe (where sys.stdout/sys.stderr are None) from crashing uvicorn/print."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        fp = open(logs_dir / "stdio.log", "a", encoding="utf-8", errors="replace")
+    except OSError:
+        fp = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = fp
+    if sys.stderr is None:
+        sys.stderr = fp
 
 
 @dataclass
@@ -52,50 +112,17 @@ _BUILD_WATCH_EXTS = frozenset({".py", ".html", ".js", ".css"})
 
 def compute_disk_build_id(src_dir: Path) -> str:
     h = hashlib.sha256()
-    root = Path(src_dir)
-    if root.exists():
-        for p in sorted(root.rglob("*")):
-            if not p.is_file() or p.suffix.lower() not in _BUILD_WATCH_EXTS:
-                continue
-            if "__pycache__" in p.parts:
-                continue
-            try:
-                st = p.stat()
-                rel = p.relative_to(root).as_posix()
-                h.update(f"{rel}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
-            except OSError:
-                continue
+    for p in sorted(Path(src_dir).rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in _BUILD_WATCH_EXTS:
+            continue
+        if "__pycache__" in p.parts:
+            continue
+        try:
+            st = p.stat()
+            h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+        except OSError:
+            continue
     return h.hexdigest()[:12]
-
-
-def ensure_valid_stdio() -> None:
-    """Ensure sys.stdout/sys.stderr are valid writable streams under pythonw.exe."""
-    if sys.stdout is None or sys.stderr is None:
-        null_fp = open(os.devnull, "w", encoding="utf-8")
-        if sys.stdout is None:
-            sys.stdout = null_fp
-        if sys.stderr is None:
-            sys.stderr = null_fp
-
-
-def append_bounded_log(log_path: Path, msg: str, *, max_bytes: int = 2 * 1024 * 1024) -> None:
-    """Append a timestamped log line while bounding disk usage cleanly."""
-    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(line)
-        if max_bytes > 0 and log_path.stat().st_size > max_bytes:
-            keep = max(512, int(max_bytes * 0.7))
-            data = log_path.read_bytes()[-keep:]
-            nl = data.find(b"\n")
-            if nl != -1 and nl + 1 < len(data):
-                data = data[nl + 1 :]
-            tmp = log_path.with_suffix(log_path.suffix + ".tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, log_path)
-    except OSError:
-        pass
 
 
 def _is_runtime_token_expired(rt: Dict[str, Any], grace_sec: float = 60.0) -> bool:
@@ -144,6 +171,8 @@ def create_shell_app(
     api.state.job_mgr = job_mgr
     api.state.config = cfg
     cfg_lock = threading.Lock()
+    health_cache_lock = threading.Lock()
+    health_cache: Dict[str, Any] = {"ts": 0.0, "ffmpeg": None, "cli_info": None}
 
     if static_dir.is_dir():
         api.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -180,6 +209,19 @@ def create_shell_app(
     def api_health():
         disk_id = compute_disk_build_id(src_dir)
         stale = bool(disk_id != startup_build_id)
+        now_m = time.monotonic()
+        with health_cache_lock:
+            cached_ff = health_cache.get("ffmpeg")
+            cached_cli = health_cache.get("cli_info")
+            if cached_ff is not None and cached_cli is not None and (now_m - float(health_cache.get("ts") or 0.0)) < 30.0:
+                ff_info = cached_ff
+                cli_info = cached_cli
+            else:
+                ff_info = find_ffmpeg_binaries()
+                cli_info = detect_colab_cli_info(adapter)
+                health_cache["ts"] = now_m
+                health_cache["ffmpeg"] = ff_info
+                health_cache["cli_info"] = cli_info
         return {
             "ok": True,
             "app": shell_cfg.app_id,
@@ -188,10 +230,11 @@ def create_shell_app(
             "port": runtime_state.get("port", shell_cfg.default_port),
             "build_id": startup_build_id,
             "disk_build_id": disk_id,
-            "buildStale": stale,
             "build_stale": stale,
+            "buildStale": stale,
             "needs_restart": stale,
-            "ffmpeg": find_ffmpeg_binaries(),
+            **cli_info,
+            "ffmpeg": ff_info,
             "bridge": adapter.health_check(),
             "mcp": adapter.get_mcp_status_summary() if hasattr(adapter, "get_mcp_status_summary") else {},
             "jobs_count": len(job_mgr.list_jobs(limit=100)),
@@ -307,7 +350,7 @@ def create_shell_app(
         if not account:
             raise HTTPException(status_code=400, detail="account 不能为空")
         try:
-            res = adapter.remove_account(account)
+            res = adapter.remove_account(account=account)
             return {"ok": True, "data": res}
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -329,6 +372,12 @@ def create_shell_app(
     def api_stop_all_runtimes():
         stopped: List[str] = []
         errors: List[str] = []
+        cancelled_jobs: List[str] = []
+        if hasattr(job_mgr, "cancel_all_and_release"):
+            with contextlib.suppress(Exception):
+                rel = job_mgr.cancel_all_and_release()
+                if isinstance(rel, dict):
+                    cancelled_jobs = list(rel.get("cancelled_jobs") or [])
         try:
             acc_data = adapter.list_accounts(refresh_usage=False)
             accounts = [
@@ -350,7 +399,7 @@ def create_shell_app(
         if accounts:
             with ThreadPoolExecutor(max_workers=min(4, len(accounts))) as pool:
                 list(pool.map(_stop_one, accounts))
-        return {"ok": True, "stopped_accounts": sorted(stopped), "errors": errors}
+        return {"ok": True, "cancelled_jobs": cancelled_jobs, "stopped_accounts": sorted(stopped), "errors": errors}
 
     @api.post("/api/system/open-url")
     def api_open_url(payload: Dict[str, Any]):
@@ -609,19 +658,17 @@ def run_tray_main_loop(
     cleanup_fn: Callable[[], None],
     log_fn: Callable[[str], None],
     on_release_gpu: Optional[Callable[[], None]] = None,
+    adapter: Any = None,
 ) -> None:
     try:
         import pystray
         from PIL import Image, ImageDraw
 
-        # Draw A2T microphone + soundwave tray icon
         img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
         draw = ImageDraw.Draw(img)
         draw.rounded_rectangle((6, 6, 58, 58), radius=14, fill=(14, 165, 233, 255))
-        draw.rounded_rectangle((24, 15, 40, 36), radius=8, fill=(255, 255, 255, 255))
-        draw.arc((18, 22, 46, 44), start=0, end=180, fill=(224, 242, 254, 255), width=3)
-        draw.line((32, 44, 32, 51), fill=(255, 255, 255, 255), width=3)
-        draw.line((24, 51, 40, 51), fill=(255, 255, 255, 255), width=3)
+        draw.polygon([(21, 18), (45, 32), (21, 46)], fill=(255, 255, 255, 255))
+        draw.rectangle((45, 18, 50, 46), fill=(186, 230, 253, 255))
 
         def on_open(_icon, _item):
             threading.Thread(
@@ -645,6 +692,9 @@ def run_tray_main_loop(
             stop_event.set()
             with contextlib.suppress(Exception):
                 job_mgr.shutdown()
+            if adapter is not None and hasattr(adapter, "close"):
+                with contextlib.suppress(Exception):
+                    adapter.close()
             with contextlib.suppress(Exception):
                 cleanup_fn()
             with contextlib.suppress(Exception):
@@ -686,18 +736,30 @@ def run_desktop_main(
     app_factory: Callable[[Dict[str, Any], Dict[str, Any], Callable[[str], None]], FastAPI],
     on_release_gpu: Optional[Callable[[FastAPI], None]] = None,
 ) -> int:
+    ensure_valid_stdio(logs_dir)
     parser = argparse.ArgumentParser(description=shell_cfg.app_title)
     parser.add_argument("--port", type=int, default=0, help="Override listen port")
     parser.add_argument("--no-browser", action="store_true", help="Run server without opening desktop GUI window")
     parser.add_argument("--no-tray", action="store_true", help="Disable system tray loop")
     args = parser.parse_args(argv)
 
-    ensure_valid_stdio()
-
     def log_line(msg: str) -> None:
-        append_bounded_log(logs_dir / "app.log", msg)
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+        with contextlib.suppress(Exception):
+            append_bounded_log(logs_dir / "app.log", line)
         with contextlib.suppress(Exception):
             print(msg, flush=True)
+
+    def _sys_excepthook(exc_type, exc_val, exc_tb) -> None:
+        tb = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+        log_line(f"[UNCAUGHT] {tb.strip()}")
+
+    def _thread_excepthook(t_args) -> None:
+        tb = "".join(traceback.format_exception(t_args.exc_type, t_args.exc_value, t_args.exc_traceback))
+        log_line(f"[THREAD_UNCAUGHT:{getattr(t_args.thread, 'name', '?')}] {tb.strip()}")
+
+    sys.excepthook = _sys_excepthook
+    threading.excepthook = _thread_excepthook
 
     runtime_state: Dict[str, Any] = {
         "port": shell_cfg.default_port,
@@ -706,8 +768,7 @@ def run_desktop_main(
         "mutex_handle": None,
     }
 
-    owns_pid_files = not args.no_browser
-    if owns_pid_files and not acquire_single_instance_mutex(shell_cfg.mutex_name, runtime_state):
+    if not args.no_browser and not acquire_single_instance_mutex(shell_cfg.mutex_name, runtime_state):
         wake_existing_instance(shell_cfg, data_dir, log_line)
         return 0
 
@@ -721,29 +782,22 @@ def run_desktop_main(
 
     pid_file = data_dir / "app.pid"
     port_file = data_dir / "active_port.txt"
-    if owns_pid_files:
-        pid_file.write_text(str(os.getpid()), encoding="utf-8")
-        port_file.write_text(str(port), encoding="utf-8")
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    port_file.write_text(str(port), encoding="utf-8")
 
     def cleanup_runtime_files() -> None:
-        if owns_pid_files:
-            for p in (pid_file, port_file):
-                with contextlib.suppress(OSError):
-                    if p.is_file():
-                        p.unlink()
-        adapter_obj = getattr(app.state, "adapter", None)
-        if adapter_obj is not None and hasattr(adapter_obj, "close"):
-            with contextlib.suppress(Exception):
-                adapter_obj.close()
+        for p in (pid_file, port_file):
+            with contextlib.suppress(OSError):
+                if p.is_file():
+                    p.unlink()
 
     app = app_factory(cfg, runtime_state, log_line)
     log_line(f"{shell_cfg.app_title} 启动 (PID={os.getpid()}, URL={app_url})")
 
-    def _serve_uvicorn() -> None:
-        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", log_config=None)
-        uvicorn.Server(uv_cfg).run()
-
-    threading.Thread(target=_serve_uvicorn, daemon=True).start()
+    threading.Thread(
+        target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning", log_config=None),
+        daemon=True,
+    ).start()
 
     if not args.no_browser:
         def _open_when_ready():
@@ -767,12 +821,16 @@ def run_desktop_main(
                 cleanup_fn=cleanup_runtime_files,
                 log_fn=log_line,
                 on_release_gpu=tray_release_cb,
+                adapter=getattr(app.state, "adapter", None),
             )
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
         app.state.job_mgr.shutdown()
+        if hasattr(app.state, "adapter") and hasattr(app.state.adapter, "close"):
+            with contextlib.suppress(Exception):
+                app.state.adapter.close()
         cleanup_runtime_files()
         log_line(f"{shell_cfg.app_title} 已优雅退出")
 

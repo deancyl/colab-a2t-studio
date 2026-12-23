@@ -39,7 +39,6 @@ from core.bridge_adapter import ColabBridgeAdapter  # noqa: E402
 from core.colab_mcp_client import DEFAULT_COLAB_MCP_ENDPOINT  # noqa: E402
 from core.desktop_shell import (  # noqa: E402
     AppShellConfig,
-    append_bounded_log,
     compute_disk_build_id,
     create_shell_app,
     ensure_valid_stdio,
@@ -47,6 +46,7 @@ from core.desktop_shell import (  # noqa: E402
     load_shell_config,
     run_desktop_main,
 )
+from core.storage_utils import append_bounded_log  # noqa: E402
 from modules.a2t.engine_bridge import A2TEngineBridge  # noqa: E402
 from modules.a2t.job_manager import A2TJobManager  # noqa: E402
 from modules.a2t.router import create_a2t_router  # noqa: E402
@@ -198,7 +198,7 @@ def _release_all_gpu(app) -> None:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    ensure_valid_stdio()
+    ensure_valid_stdio(LOGS_DIR)
     _install_crash_hook()
     return run_desktop_main(
         SHELL_CFG,
