@@ -63,14 +63,72 @@ SHELL_CFG = AppShellConfig(
         "free_hardware_strategy",
         "free_cpu_max_minutes",
         "pro_gpu",
+        "asr_engine",
         "pro_auto_stop",
         "keep_free_warm",
+        "parallel_accounts",
         "use_spk",
         "wait_gpu_enabled",
         "wait_gpu_max_minutes",
         "wait_gpu_fallback_cpu",
     ),
 )
+
+_VALID_MODES = frozenset({"free", "pro"})
+_VALID_FREE_STRATEGIES = frozenset({"auto", "cpu", "t4"})
+_VALID_PRO_GPUS = frozenset({"T4", "L4", "A100", "H100", "G4"})
+_VALID_ASR_ENGINES = frozenset({"auto", "funasr", "seaco", "sherpa", "qwen3"})
+_BOOL_CONFIG_KEYS = frozenset({
+    "pro_auto_stop",
+    "keep_free_warm",
+    "parallel_accounts",
+    "use_spk",
+    "wait_gpu_enabled",
+    "wait_gpu_fallback_cpu",
+})
+
+
+def validate_a2t_config(updates: Dict[str, Any]) -> Dict[str, Any]:
+    """Strictly validate user-editable A2T config fields before persisting."""
+    out: Dict[str, Any] = {}
+    for k, v in updates.items():
+        if k == "preferred_mode":
+            if not isinstance(v, str) or v.strip().lower() not in _VALID_MODES:
+                raise ValueError(f"preferred_mode 非法: {v!r}（仅支持 free / pro）")
+            out[k] = v.strip().lower()
+        elif k == "free_hardware_strategy":
+            if not isinstance(v, str) or v.strip().lower() not in _VALID_FREE_STRATEGIES:
+                raise ValueError(f"free_hardware_strategy 非法: {v!r}（仅支持 auto / cpu / t4）")
+            out[k] = v.strip().lower()
+        elif k == "pro_gpu":
+            if not isinstance(v, str) or v.strip().upper() not in _VALID_PRO_GPUS:
+                raise ValueError(f"pro_gpu 非法: {v!r}（仅支持 T4 / L4 / A100 / H100 / G4）")
+            out[k] = v.strip().upper()
+        elif k == "asr_engine":
+            if not isinstance(v, str) or v.strip().lower() not in _VALID_ASR_ENGINES:
+                raise ValueError(f"asr_engine 非法: {v!r}（仅支持 auto / funasr / seaco / sherpa / qwen3）")
+            out[k] = v.strip().lower()
+        elif k == "free_cpu_max_minutes":
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"free_cpu_max_minutes 必须为数字，收到: {v!r}")
+            fv = float(v)
+            if not (0.0 <= fv <= 1440.0):
+                raise ValueError(f"free_cpu_max_minutes 超出范围 0..1440: {fv}")
+            out[k] = fv
+        elif k == "wait_gpu_max_minutes":
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"wait_gpu_max_minutes 必须为数字，收到: {v!r}")
+            fv = float(v)
+            if not (1.0 <= fv <= 120.0):
+                raise ValueError(f"wait_gpu_max_minutes 超出范围 1..120: {fv}")
+            out[k] = fv
+        elif k in _BOOL_CONFIG_KEYS:
+            if not isinstance(v, bool):
+                raise ValueError(f"{k} 必须为布尔值，收到: {v!r}")
+            out[k] = v
+        else:
+            out[k] = v
+    return out
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "port": 18805,
@@ -81,16 +139,17 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "free_hardware_strategy": "auto",
     "free_cpu_max_minutes": 15.0,
     "pro_gpu": "T4",
+    "asr_engine": "auto",
     "pro_auto_stop": True,
     "pro_post_idle_stop_sec": 180,
     "keep_free_warm": True,
+    "parallel_accounts": True,
     "use_spk": True,
     "wait_gpu_enabled": True,
     "wait_gpu_interval_sec": 60.0,
     "wait_gpu_max_minutes": 30.0,
     "wait_gpu_fallback_cpu": True,
     "poll_interval_sec": 3.5,
-    "heartbeat_interval_sec": 150,
     "max_upload_mb": 2048,
     "http_proxy": "",
     "colab_backend": "bridge",
@@ -127,6 +186,8 @@ def create_app(
     hotwords_file = Path(str(cfg.get("hotwords_file") or (DATA_DIR / "hotwords.txt")))
     uploads_dir = Path(str(cfg.get("uploads_dir") or (DATA_DIR / "uploads")))
 
+    poll_raw = cfg.get("poll_interval_sec")
+    idle_raw = cfg.get("pro_post_idle_stop_sec")
     job_mgr = A2TJobManager(
         adapter=adapter,
         engine=engine,
@@ -134,8 +195,8 @@ def create_app(
         hotwords_file=hotwords_file,
         uploads_dir=uploads_dir,
         default_session_name=str(cfg.get("default_session_name") or "asr-studio-task"),
-        poll_interval_sec=float(cfg.get("poll_interval_sec") or 3.5),
-        pro_post_idle_stop_sec=float(cfg.get("pro_post_idle_stop_sec", 180.0)),
+        poll_interval_sec=float(3.5 if poll_raw is None else poll_raw),
+        pro_post_idle_stop_sec=float(180.0 if idle_raw is None else idle_raw),
     )
 
     rt_state = runtime_state_override if runtime_state_override is not None else {"port": int(cfg.get("port", 18805))}
@@ -155,6 +216,7 @@ def create_app(
         startup_build_id=STARTUP_BUILD_ID,
         on_open_gui=lambda url: launch_edge_app(url, app_title=SHELL_CFG.app_title, data_dir=DATA_DIR, log_fn=logger),
         on_cleanup_runtime=None,
+        config_validator=validate_a2t_config,
     )
     app.include_router(
         create_a2t_router(

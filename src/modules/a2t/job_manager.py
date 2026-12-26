@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -15,13 +18,90 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from ...core.storage_utils import atomic_write_json, safe_read_json
+    from ...core.storage_utils import atomic_replace_with_retry, atomic_write_json, safe_read_json
     from .engine_bridge import A2TEngineBridge, plan_hardware_route, render_export_content
     from .runtime_provisioner import _classify_gpu_provision_error, provision_account_runtime
 except (ImportError, ValueError):
-    from core.storage_utils import atomic_write_json, safe_read_json  # type: ignore
+    from core.storage_utils import atomic_replace_with_retry, atomic_write_json, safe_read_json  # type: ignore
     from modules.a2t.engine_bridge import A2TEngineBridge, plan_hardware_route, render_export_content  # type: ignore
     from modules.a2t.runtime_provisioner import _classify_gpu_provision_error, provision_account_runtime  # type: ignore
+
+
+STATUS_MARKER = "=== FUNASR_TRANSCRIBE_STATUS ==="
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Persist UTF-8 text atomically via .tmp + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fh.fileno())
+        atomic_replace_with_retry(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
+
+
+def _extract_status_payload(stdout: str) -> Dict[str, Any]:
+    """Parse transcribe_status JSON (supports multi-line indent=2 JSON after marker and legacy single-line JSON)."""
+    raw = str(stdout or "").strip()
+    if not raw:
+        return {}
+    decoder = json.JSONDecoder()
+    if STATUS_MARKER in raw:
+        after = raw.split(STATUS_MARKER)[-1]
+        brace_idx = after.find("{")
+        if brace_idx >= 0:
+            try:
+                obj, _ = decoder.raw_decode(after, brace_idx)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+    if raw.startswith("{"):
+        try:
+            obj, _ = decoder.raw_decode(raw, 0)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    for line in reversed(raw.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    return {}
+
+
+def _normalize_transcript_segments(tdata: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Normalize transcript.json segments across both `segments`/`speaker` and `sentences`/`spk` schemas."""
+    raw_segs = tdata.get("segments")
+    if not (isinstance(raw_segs, list) and raw_segs):
+        alt = tdata.get("sentences")
+        if isinstance(alt, list):
+            raw_segs = alt
+        elif not isinstance(raw_segs, list):
+            raw_segs = []
+    out: List[Dict[str, Any]] = []
+    for seg in raw_segs:
+        if not isinstance(seg, dict):
+            continue
+        item = dict(seg)
+        spk_val = item.get("speaker")
+        if spk_val is None or str(spk_val).strip() == "":
+            spk_val = item.get("spk")
+        item["speaker"] = "" if spk_val is None else str(spk_val).strip()
+        out.append(item)
+    return out
 
 
 ACTIVE_JOB_STATUSES = frozenset({"queued", "preparing", "provisioning", "waiting_gpu", "uploading", "transcribing", "downloading"})
@@ -92,8 +172,8 @@ class A2TJobManager:
         self.uploads_dir = Path(uploads_dir).resolve() if uploads_dir is not None else None
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.default_session_name = default_session_name or "asr-studio-task"
-        self.poll_interval_sec = max(1.5, float(poll_interval_sec or 3.5))
-        self.pro_post_idle_stop_sec = max(0.0, float(pro_post_idle_stop_sec or 180.0))
+        self.poll_interval_sec = max(1.5, float(3.5 if poll_interval_sec is None else poll_interval_sec))
+        self.pro_post_idle_stop_sec = max(0.0, float(180.0 if pro_post_idle_stop_sec is None else pro_post_idle_stop_sec))
         self.max_poll_sec_override: Optional[float] = None
         self.poll_max_consecutive_errors: int = 10
 
@@ -270,6 +350,7 @@ class A2TJobManager:
         free_strategy: str = "auto",
         free_cpu_max_minutes: float = 15.0,
         pro_gpu: str = "T4",
+        asr_engine: str = "auto",
         selected_accounts: Optional[Sequence[str]] = None,
         available_accounts: Optional[Sequence[Dict[str, Any]]] = None,
         use_spk: bool = True,
@@ -297,22 +378,27 @@ class A2TJobManager:
         if not clean_files:
             raise ValueError("请至少选择一个音视频文件或 .zip 压缩包。")
 
+        hw_words = [str(w).strip() for w in (hotwords if hotwords is not None else self.read_hotwords()) if str(w).strip()]
         total_dur = sum(float(f.get("duration_sec") or 0.0) for f in clean_files)
+        cpu_max_min = 15.0 if free_cpu_max_minutes is None else float(free_cpu_max_minutes)
+        wait_iv_sec = 60.0 if wait_gpu_interval_sec is None else float(wait_gpu_interval_sec)
+        wait_max_min = 30.0 if wait_gpu_max_minutes is None else float(wait_gpu_max_minutes)
         route = plan_hardware_route(
             mode=mode,
             free_strategy=free_strategy,
             pro_gpu=pro_gpu,
             total_duration_sec=total_dur,
-            free_cpu_max_minutes=free_cpu_max_minutes,
+            free_cpu_max_minutes=cpu_max_min,
             available_accounts=available_accounts,
             selected_accounts=selected_accounts,
+            asr_engine=asr_engine,
+            has_hotwords=bool(hw_words),
         )
         eligible = list(route["eligible_accounts"])
         if not eligible:
             tier_label = "Pro" if route["mode"] == "pro" else "Free"
             raise ValueError(f"当前没有可用的 {tier_label} 账号，请先在右上角绑定账号或切换模式。")
 
-        hw_words = [str(w).strip() for w in (hotwords if hotwords is not None else self.read_hotwords()) if str(w).strip()]
         job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         jdir = self._job_dir(job_id)
 
@@ -328,6 +414,10 @@ class A2TJobManager:
             "mode": route["mode"],
             "free_strategy": free_strategy,
             "pro_gpu": pro_gpu,
+            "asr_engine": route.get("asr_engine", "funasr"),
+            "asr_engine_requested": route.get("asr_engine_requested", "auto"),
+            "asr_engine_desc": route.get("asr_engine_desc", ""),
+            "asr_engine_bench": route.get("asr_engine_bench", ""),
             "primary_gpu": route["primary_gpu"],
             "fallback_chain": route["fallback_chain"],
             "route_reason": route["reason"],
@@ -341,12 +431,12 @@ class A2TJobManager:
             "keep_free_warm": bool(keep_free_warm),
             "parallel_accounts": bool(parallel_accounts),
             "wait_gpu_enabled": bool(wait_gpu_enabled),
-            "wait_gpu_interval_sec": max(0.05, float(wait_gpu_interval_sec or 60.0)),
-            "wait_gpu_max_minutes": max(0.01, float(wait_gpu_max_minutes or 30.0)),
+            "wait_gpu_interval_sec": max(0.05, wait_iv_sec),
+            "wait_gpu_max_minutes": max(0.01, wait_max_min),
             "wait_gpu_fallback_cpu": bool(wait_gpu_fallback_cpu),
             "wait_attempt": 0,
             "wait_elapsed_sec": 0.0,
-            "wait_max_sec": round(max(0.01, float(wait_gpu_max_minutes or 30.0)) * 60.0, 1),
+            "wait_max_sec": round(max(0.01, wait_max_min) * 60.0, 1),
             "chunk_mode": "direct",  # Reserved for v2 local FFmpeg long-audio chunking
             "files": clean_files,
             "total_files": len(clean_files),
@@ -649,20 +739,24 @@ class A2TJobManager:
         remote_script: str,
         use_spk: bool,
         hotwords: Sequence[str],
+        asr_engine: str = "funasr",
         cancel_ev: threading.Event,
     ) -> None:
-        """Start detached FunASR transcription on Colab and poll until completion with timeout/circuit-breaker."""
-        self._update_job(job_id, status="transcribing", stage_label=f"云端 FunASR 转写中 ({account} · {hw_label})...")
+        """Start detached ASR transcription on Colab and poll until completion with timeout/circuit-breaker."""
+        self._update_job(job_id, status="transcribing", stage_label=f"云端 {asr_engine} 转写中 ({account} · {hw_label})...")
         hotwords_str = " ".join(hotwords)
+        hotwords_b64 = base64.b64encode("\n".join(hotwords).encode("utf-8")).decode("ascii") if hotwords else ""
         start_code = (
             "import os, subprocess, sys\n"
             f"os.makedirs({remote_out_dir!r}, exist_ok=True)\n"
             "env = dict(os.environ)\n"
             "env['ASR_MODE'] = 'transcribe_start'\n"
+            f"env['ASR_ENGINE'] = {str(asr_engine or 'funasr')!r}\n"
             f"env['ASR_INPUT'] = {remote_input!r}\n"
             f"env['ASR_OUT_DIR'] = {remote_out_dir!r}\n"
             f"env['ASR_USE_SPK'] = {'1' if use_spk else '0'!r}\n"
             f"env['ASR_HOTWORDS'] = {hotwords_str!r}\n"
+            f"env['ASR_HOTWORDS_B64'] = {hotwords_b64!r}\n"
             "env['ASR_AUTO_INSTALL'] = '1'\n"
             f"p = subprocess.run([sys.executable, {remote_script!r}], env=env, capture_output=True, text=True, timeout=150)\n"
             "print(p.stdout)\n"
@@ -743,15 +837,7 @@ class A2TJobManager:
 
             consecutive_rpc_err = 0
             stdout = str((st_res or {}).get("stdout") or "").strip()
-            payload: Dict[str, Any] = {}
-            for line in reversed(stdout.splitlines()):
-                s = line.strip()
-                if s.startswith("{") and s.endswith("}"):
-                    try:
-                        payload = json.loads(s)
-                        break
-                    except Exception:
-                        continue
+            payload = _extract_status_payload(stdout)
 
             if not payload:
                 consecutive_empty += 1
@@ -762,7 +848,7 @@ class A2TJobManager:
                 continue
             consecutive_empty = 0
 
-            st = str(payload.get("status") or "").lower()
+            st = str(payload.get("state") or payload.get("status") or "").lower()
             stage = str(payload.get("stage") or st or "running")
             eta = payload.get("eta_sec")
             comp = int(payload.get("completed_files") or 0)
@@ -793,8 +879,8 @@ class A2TJobManager:
 
             if st in {"done", "completed"}:
                 return
-            if st in {"failed", "error"}:
-                tail = payload.get("tail") or []
+            if st in {"failed", "error", "crashed_or_exited"}:
+                tail = payload.get("log_tail") if isinstance(payload.get("log_tail"), list) else (payload.get("tail") or [])
                 detail = str(payload.get("error") or (tail[-1] if tail else "云端转写异常退出"))
                 raise RuntimeError(detail)
 
@@ -853,8 +939,8 @@ class A2TJobManager:
             )
             tdata = safe_read_json(local_json) or {}
             matched_src = src_by_stem.get(stem) or (shard_files[0] if len(shard_files) == 1 else {})
-            segments = tdata.get("segments") if isinstance(tdata.get("segments"), list) else []
-            speakers = sorted({str(s.get("speaker") or "").strip() for s in segments if isinstance(s, dict) and s.get("speaker")})
+            segments = _normalize_transcript_segments(tdata)
+            speakers = sorted({str(s.get("speaker") or "").strip() for s in segments if s.get("speaker")})
             for ext_fmt in ("txt", "srt"):
                 txt_content, _, ext = render_export_content(
                     fmt=ext_fmt,
@@ -863,7 +949,7 @@ class A2TJobManager:
                     full_text=str(tdata.get("text") or tdata.get("full_text") or ""),
                     metadata={"duration_sec": tdata.get("duration_sec") or matched_src.get("duration_sec"), "hardware": hw_label},
                 )
-                (local_item_dir / f"{stem}{ext}").write_text(txt_content, encoding="utf-8")
+                _atomic_write_text(local_item_dir / f"{stem}{ext}", txt_content)
 
             file_key = f"s{shard_idx}_{stem}"
             shard_results.append({
@@ -894,6 +980,7 @@ class A2TJobManager:
         mode: str,
         use_spk: bool,
         hotwords: Sequence[str],
+        asr_engine: str = "funasr",
         pro_auto_stop: bool,
         keep_free_warm: bool,
         funasr_script: Path,
@@ -934,7 +1021,7 @@ class A2TJobManager:
         remote_root = f"/content/a2t_studio/{job_id}_s{shard_idx}"
         remote_in_dir = f"{remote_root}/in"
         remote_out_dir = f"{remote_root}/out"
-        remote_script = "/content/funasr_transcribe.py"
+        remote_script = f"/content/{funasr_script.name}"
         worker_succeeded = False
 
         try:
@@ -966,6 +1053,7 @@ class A2TJobManager:
                 remote_script=remote_script,
                 use_spk=use_spk,
                 hotwords=hotwords,
+                asr_engine=asr_engine,
                 cancel_ev=cancel_ev,
             )
 
@@ -1014,9 +1102,21 @@ class A2TJobManager:
             fallback_cpu_ev = self._fallback_cpu_events.get(job_id) or threading.Event()
 
         try:
-            funasr_script = self.engine.resolve_funasr_script()
+            asr_engine = str(job.get("asr_engine") or "funasr").strip().lower()
+            asr_engine_req = str(job.get("asr_engine_requested") or asr_engine).strip().lower()
+            resolve_fn = getattr(self.engine, "resolve_engine_script", None)
+            funasr_script = resolve_fn(asr_engine) if callable(resolve_fn) else self.engine.resolve_funasr_script()
+            if not funasr_script and asr_engine_req == "auto" and asr_engine != "funasr":
+                fallback_script = resolve_fn("funasr") if callable(resolve_fn) else self.engine.resolve_funasr_script()
+                if fallback_script:
+                    self._append_log(
+                        job_id,
+                        f"ℹ️ 未发现 {asr_engine} 引擎脚本，智能模式自动回退至 {fallback_script.name}。",
+                    )
+                    asr_engine = "funasr"
+                    funasr_script = fallback_script
             if not funasr_script:
-                raise RuntimeError("未找到 funasr_transcribe.py 引擎脚本，请确认 colab-bridge 或 vendor 目录完整。")
+                raise RuntimeError(f"未找到引擎 {asr_engine} 对应的远端转写脚本，请确认 colab-bridge 或 vendor 目录完整。")
 
             self._update_job(job_id, status="provisioning", stage_label="正在调度 Colab 算力...", progress_pct=5.0)
             files = list(job.get("files") or [])
@@ -1029,8 +1129,8 @@ class A2TJobManager:
             keep_free_warm = bool(job.get("keep_free_warm", True))
             parallel_accounts = bool(job.get("parallel_accounts", True))
             wait_gpu_enabled = bool(job.get("wait_gpu_enabled", True))
-            wait_gpu_interval_sec = float(job.get("wait_gpu_interval_sec", 60.0))
-            wait_gpu_max_minutes = float(job.get("wait_gpu_max_minutes", 30.0))
+            wait_gpu_interval_sec = float(60.0 if job.get("wait_gpu_interval_sec") is None else job.get("wait_gpu_interval_sec"))
+            wait_gpu_max_minutes = float(30.0 if job.get("wait_gpu_max_minutes") is None else job.get("wait_gpu_max_minutes"))
             wait_gpu_fallback_cpu = bool(job.get("wait_gpu_fallback_cpu", True))
 
             use_parallel = parallel_accounts and len(files) > 1 and len(accounts) > 1
@@ -1057,6 +1157,7 @@ class A2TJobManager:
                             mode=mode,
                             use_spk=use_spk,
                             hotwords=hotwords,
+                            asr_engine=asr_engine,
                             pro_auto_stop=pro_auto_stop,
                             keep_free_warm=keep_free_warm,
                             funasr_script=funasr_script,
@@ -1107,6 +1208,7 @@ class A2TJobManager:
                     mode=mode,
                     use_spk=use_spk,
                     hotwords=hotwords,
+                    asr_engine=asr_engine,
                     pro_auto_stop=pro_auto_stop,
                     keep_free_warm=keep_free_warm,
                     funasr_script=funasr_script,
@@ -1160,11 +1262,11 @@ class A2TJobManager:
         for idx, res in enumerate(job.get("results") or []):
             file_key = str(res.get("file_key") or f"item_{idx}")
             tdata = safe_read_json(Path(str(res.get("transcript_json") or ""))) or {}
-            segments = tdata.get("segments") if isinstance(tdata.get("segments"), list) else []
+            segments = _normalize_transcript_segments(tdata)
             f_rev = files_review.get(file_key) if isinstance(files_review.get(file_key), dict) else {}
             speaker_map = f_rev.get("speaker_map") if isinstance(f_rev.get("speaker_map"), dict) else {}
             text_overrides = f_rev.get("text_overrides") if isinstance(f_rev.get("text_overrides"), dict) else {}
-            speakers = sorted({str(s.get("speaker") or "").strip() for s in segments if isinstance(s, dict) and s.get("speaker")})
+            speakers = sorted({str(s.get("speaker") or "").strip() for s in segments if s.get("speaker")})
             src_path = str(res.get("source_path") or "")
             items.append({
                 "file_key": file_key,
@@ -1216,17 +1318,18 @@ class A2TJobManager:
                 out_dir = Path(str(res.get("output_dir") or ""))
                 if out_dir.is_dir():
                     stem = Path(str(res.get("title") or file_key)).stem
+                    norm_segs = _normalize_transcript_segments(tdata)
                     for fmt in ("txt", "srt"):
                         content, _, ext = render_export_content(
                             fmt=fmt,
                             title=str(res.get("title") or file_key),
-                            segments=tdata.get("segments") or [],
-                            full_text=str(tdata.get("text") or ""),
+                            segments=norm_segs,
+                            full_text=str(tdata.get("text") or tdata.get("full_text") or ""),
                             speaker_map=cur.get("speaker_map"),
                             text_overrides=cur.get("text_overrides"),
                             metadata={"duration_sec": res.get("duration_sec"), "hardware": res.get("hardware")},
                         )
-                        (out_dir / f"{_safe_filename(stem)}{ext}").write_text(content, encoding="utf-8")
+                        _atomic_write_text(out_dir / f"{_safe_filename(stem)}{ext}", content)
                 break
         return {"ok": True, "file_key": file_key, "saved": cur}
 

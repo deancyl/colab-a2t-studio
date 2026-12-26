@@ -25,6 +25,10 @@
     renderedLogCount: 0,
     loginFlowId: "",
     formDirty: false,
+    manuallyClearedTiers: new Set(),
+    pollFailCount: 0,
+    healthFailCount: 0,
+    confirmResolve: null,
     reviewDirty: false,
     submittingJob: false,
     toastTimer: null,
@@ -83,14 +87,124 @@
     return s;
   }
 
+  function showConfirm({ title = "请确认操作", message = "", okText = "确认", okClass = "btn btn-danger", cancelText = "取消" } = {}) {
+    return new Promise((resolve) => {
+      if (state.confirmResolve) {
+        const prev = state.confirmResolve;
+        state.confirmResolve = null;
+        prev(false);
+      }
+      state.confirmResolve = resolve;
+      $("confirmModalTitle").textContent = title;
+      $("confirmModalText").textContent = message;
+      const okBtn = $("btnConfirmOk");
+      const cancelBtn = $("btnConfirmCancel");
+      okBtn.textContent = okText;
+      okBtn.className = okClass;
+      cancelBtn.textContent = cancelText;
+      $("modalConfirm").classList.remove("hidden");
+      cancelBtn.focus();
+    });
+  }
+
+  function closeConfirm(result) {
+    $("modalConfirm").classList.add("hidden");
+    if (state.confirmResolve) {
+      const fn = state.confirmResolve;
+      state.confirmResolve = null;
+      fn(Boolean(result));
+    }
+  }
+
+  function updateDisconnectBanner(source, ok) {
+    if (source === "poll") state.pollFailCount = ok ? 0 : state.pollFailCount + 1;
+    if (source === "health") state.healthFailCount = ok ? 0 : state.healthFailCount + 1;
+    const shouldShow = state.pollFailCount >= 2 || state.healthFailCount >= 2;
+    $("disconnectBanner").classList.toggle("hidden", !shouldShow);
+  }
+
+  function updateFreeCpuMaxLabel(minutes) {
+    const m = Math.max(1, Number(minutes || state.config.free_cpu_max_minutes || 15));
+    const opt = $("optFreeStrategyAuto");
+    if (opt) {
+      opt.textContent = `智能路由（≤${m}分钟优先 CPU，>${m}分钟优先 T4 + 503 自动回退 CPU）`;
+    }
+  }
+
+  function syncLinkedControls() {
+    const isPro = state.mode === "pro";
+    const isForceCpu = !isPro && $("selFreeStrategy").value === "cpu";
+    const engine = $("selAsrEngine") ? $("selAsrEngine").value : "auto";
+
+    // Pro mode disables keep_free_warm
+    const keepChk = $("chkKeepFreeWarm");
+    const keepRow = $("rowKeepFreeWarm");
+    const keepHint = $("hintKeepFreeWarm");
+    if (keepChk && keepRow && keepHint) {
+      keepChk.disabled = isPro;
+      keepRow.classList.toggle("option-disabled", isPro);
+      if (isPro) {
+        keepHint.textContent = "Pro 付费模式默认自动停机止费，不使用免费热机。";
+        keepHint.classList.remove("hidden");
+      } else {
+        keepHint.textContent = "";
+        keepHint.classList.add("hidden");
+      }
+    }
+
+    // Force CPU disables wait_gpu controls
+    const waitChk = $("chkWaitGpuEnabled");
+    const waitInp = $("inpWaitGpuMaxMin");
+    const waitRow = $("rowWaitGpu");
+    const waitHint = $("hintWaitGpu");
+    if (waitChk && waitInp && waitRow && waitHint) {
+      waitChk.disabled = isForceCpu;
+      waitInp.disabled = isForceCpu;
+      waitRow.classList.toggle("option-disabled", isForceCpu);
+      if (isForceCpu) {
+        waitHint.textContent = "当前为强制 CPU 模式，无需排队等待 GPU。";
+        waitHint.classList.remove("hidden");
+      } else {
+        waitHint.textContent = "";
+        waitHint.classList.add("hidden");
+      }
+    }
+
+    // Engine capability hints
+    const engHint = $("asrEngineHint");
+    if (engHint) {
+      engHint.classList.remove("warn");
+      if (engine === "qwen3" && isForceCpu) {
+        engHint.textContent = "⚠️ Qwen3-ASR 仅支持 GPU（实验），纯 CPU 模式下建议切回「智能推荐」或「Free CPU 极速（SenseVoice）」。";
+        engHint.classList.add("warn");
+        engHint.classList.remove("hidden");
+      } else if (engine === "qwen3") {
+        engHint.textContent = "ℹ️ 实验引擎：需分配到 GPU 运行，若当前任务回退至 CPU 请改用其它引擎。";
+        engHint.classList.remove("hidden");
+      } else if (engine === "sherpa") {
+        engHint.textContent = "ℹ️ 免 PyTorch 轻量化引擎，最适合 Free CPU 极速免排队转写。";
+        engHint.classList.remove("hidden");
+      } else {
+        engHint.textContent = "";
+        engHint.classList.add("hidden");
+      }
+    }
+  }
+
   async function saveConfigPatch(patch) {
     try {
-      await api("/api/config", {
+      const res = await api("/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-    } catch (_) {}
+      if (res && res.config) {
+        state.config = res.config;
+        updateFreeCpuMaxLabel(res.config.free_cpu_max_minutes);
+      }
+    } catch (e) {
+      toast(`保存设置失败: ${e.message}`, 4000);
+    }
   }
 
   function syncPresetHighlight() {
@@ -123,6 +237,7 @@
     $("freeOptionsBox").classList.toggle("hidden", state.mode !== "free");
     $("proOptionsBox").classList.toggle("hidden", state.mode !== "pro");
     syncPresetHighlight();
+    syncLinkedControls();
     renderAccounts();
     updateRoutePreview();
     if (persist) saveConfigPatch({ preferred_mode: state.mode });
@@ -138,11 +253,19 @@
       return;
     }
 
-    // Ensure at least one eligible account is checked if current selection has none in this tier (only when form is clean)
+    // Auto-select first eligible account in this tier unless user manually cleared all in this tier
     const validNames = new Set(filtered.map((a) => a.account));
     const currentInTier = [...state.selectedAccounts].filter((n) => validNames.has(n));
-    if (!currentInTier.length && !state.formDirty) {
+    if (!currentInTier.length && !state.manuallyClearedTiers.has(targetTier)) {
       state.selectedAccounts.add(filtered[0].account);
+    }
+
+    const rtMap = new Map();
+    for (const rt of state.runtimes || []) {
+      const acct = String(rt.account || rt.account_name || "").trim();
+      if (!acct) continue;
+      if (!rtMap.has(acct)) rtMap.set(acct, []);
+      rtMap.get(acct).push(rt);
     }
 
     box.innerHTML = filtered
@@ -151,6 +274,10 @@
         const badge = targetTier === "pro"
           ? `<span class="acc-badge pro">Pro · ${Number(a.ccu_balance || 0).toFixed(1)} CCU</span>`
           : `<span class="acc-badge">Free</span>`;
+        const acctRts = rtMap.get(a.account) || [];
+        const stopBtn = acctRts.length
+          ? `<button type="button" class="acc-stop-btn" data-acc="${escapeHtml(a.account)}" title="释放该账号的活跃云端运行时">释放${acctRts.length > 1 ? `(${acctRts.length})` : ""}</button>`
+          : "";
         return `
           <div class="acc-item">
             <label class="acc-left">
@@ -159,6 +286,7 @@
             </label>
             <span class="acc-right">
               ${badge}
+              ${stopBtn}
               <button type="button" class="acc-remove-btn" data-acc="${escapeHtml(a.account)}" title="解绑该账号">解绑</button>
             </span>
           </div>`;
@@ -167,9 +295,48 @@
 
     box.querySelectorAll(".acc-chk").forEach((chk) => {
       chk.addEventListener("change", () => {
-        if (chk.checked) state.selectedAccounts.add(chk.value);
-        else state.selectedAccounts.delete(chk.value);
+        if (chk.checked) {
+          state.selectedAccounts.add(chk.value);
+          state.manuallyClearedTiers.delete(targetTier);
+        } else {
+          state.selectedAccounts.delete(chk.value);
+          const leftInTier = [...state.selectedAccounts].filter((n) => validNames.has(n));
+          if (!leftInTier.length) state.manuallyClearedTiers.add(targetTier);
+        }
         updateRoutePreview();
+      });
+    });
+
+    box.querySelectorAll(".acc-stop-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const acct = btn.dataset.acc || "";
+        if (!acct) return;
+        const acctRts = rtMap.get(acct) || [];
+        const confirmed = await showConfirm({
+          title: "释放单号运行时",
+          message: `确定释放账号「${acct}」上的 ${acctRts.length} 个云端运行时吗？释放后该实例将立即停止计费。`,
+          okText: "确认释放",
+          okClass: "btn btn-danger",
+        });
+        if (!confirmed) return;
+        try {
+          const singleSession = acctRts.length === 1
+            ? (acctRts[0].session_name || acctRts[0].session || acctRts[0].name || null)
+            : null;
+          await api("/api/runtimes/stop", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              account: acct,
+              session_name: singleSession,
+              stop_all_for_account: acctRts.length > 1 || !singleSession,
+            }),
+          });
+          toast(`🛑 已请求释放账号「${acct}」的运行时`);
+          await refreshAccounts(true);
+        } catch (e) {
+          toast(`释放失败: ${e.message}`, 4000);
+        }
       });
     });
 
@@ -177,7 +344,13 @@
       btn.addEventListener("click", async () => {
         const acct = btn.dataset.acc || "";
         if (!acct) return;
-        if (!window.confirm(`确定解绑账号「${acct}」吗？解绑后仅删除本地授权缓存，不会影响你的 Google 账号本身。`)) return;
+        const confirmed = await showConfirm({
+          title: "解绑 Google 账号",
+          message: `确定解绑账号「${acct}」吗？解绑后仅删除本地授权缓存，不会影响你的 Google 账号本身。`,
+          okText: "确认解绑",
+          okClass: "btn btn-danger",
+        });
+        if (!confirmed) return;
         try {
           await api("/api/accounts/remove", {
             method: "POST",
@@ -238,6 +411,7 @@
           mode: state.mode,
           free_strategy: $("selFreeStrategy").value,
           pro_gpu: $("selProGpu").value,
+          asr_engine: $("selAsrEngine").value,
           selected_accounts: sel,
         }),
       });
@@ -315,7 +489,13 @@
         e.stopPropagation();
         const jid = btn.dataset.jid || "";
         if (!jid) return;
-        if (!window.confirm("确定删除这条历史任务记录及本地输出文稿吗？")) return;
+        const confirmed = await showConfirm({
+          title: "删除历史任务",
+          message: "确定删除这条历史任务记录及本地输出文稿吗？",
+          okText: "确认删除",
+          okClass: "btn btn-danger",
+        });
+        if (!confirmed) return;
         try {
           await api(`/api/a2t/jobs/${encodeURIComponent(jid)}`, { method: "DELETE" });
           if (state.activeJobId === jid) {
@@ -430,6 +610,13 @@
   }
 
   async function selectJob(jobId) {
+    if (state.reviewDirty && jobId !== state.activeJobId) {
+      const saved = await saveCurrentReview(true);
+      if (!saved) {
+        toast("当前审校修改保存失败，已取消切换任务", 4000);
+        return;
+      }
+    }
     state.activeJobId = jobId;
     renderJobsHistory();
     try {
@@ -673,7 +860,10 @@
       }
       $("hotwordsBadge").textContent = String(hw.count || 0);
       $("txtHotwords").value = hw.raw || "";
-    } catch (_) {}
+      updateDisconnectBanner("health", true);
+    } catch (_) {
+      updateDisconnectBanner("health", false);
+    }
   }
 
   async function loadConfig(force = false) {
@@ -685,11 +875,14 @@
       state.config = c;
       if (c.free_hardware_strategy) $("selFreeStrategy").value = c.free_hardware_strategy;
       if (c.pro_gpu) $("selProGpu").value = c.pro_gpu;
+      if (c.asr_engine && $("selAsrEngine")) $("selAsrEngine").value = c.asr_engine;
       if (c.pro_auto_stop !== undefined) $("chkProAutoStop").checked = Boolean(c.pro_auto_stop);
       if (c.keep_free_warm !== undefined) $("chkKeepFreeWarm").checked = Boolean(c.keep_free_warm);
+      if (c.parallel_accounts !== undefined) $("chkParallelAccounts").checked = Boolean(c.parallel_accounts);
       if (c.use_spk !== undefined) $("chkUseSpk").checked = Boolean(c.use_spk);
       if (c.wait_gpu_enabled !== undefined) $("chkWaitGpuEnabled").checked = Boolean(c.wait_gpu_enabled);
       if (c.wait_gpu_max_minutes !== undefined) $("inpWaitGpuMaxMin").value = String(c.wait_gpu_max_minutes);
+      updateFreeCpuMaxLabel(c.free_cpu_max_minutes);
       applyModeUI(c.preferred_mode || "free", false);
     } catch (_) {}
   }
@@ -713,7 +906,10 @@
       } else if (state.jobs.length) {
         await selectJob(state.jobs[0].job_id);
       }
-    } catch (_) {}
+      updateDisconnectBanner("poll", true);
+    } catch (_) {
+      updateDisconnectBanner("poll", false);
+    }
   }
 
   async function submitJob(forceParallel = false) {
@@ -736,6 +932,7 @@
       mode: state.mode,
       free_strategy: $("selFreeStrategy").value,
       pro_gpu: $("selProGpu").value,
+      asr_engine: $("selAsrEngine").value,
       selected_accounts: selAccs,
       use_spk: $("chkUseSpk").checked,
       pro_auto_stop: $("chkProAutoStop").checked,
@@ -794,14 +991,21 @@
     $("selFreeStrategy").addEventListener("change", () => {
       saveConfigPatch({ free_hardware_strategy: $("selFreeStrategy").value });
       syncPresetHighlight();
+      syncLinkedControls();
       updateRoutePreview();
     });
     $("selProGpu").addEventListener("change", () => {
       saveConfigPatch({ pro_gpu: $("selProGpu").value });
       updateRoutePreview();
     });
+    $("selAsrEngine").addEventListener("change", () => {
+      saveConfigPatch({ asr_engine: $("selAsrEngine").value });
+      syncLinkedControls();
+      updateRoutePreview();
+    });
     $("chkProAutoStop").addEventListener("change", () => saveConfigPatch({ pro_auto_stop: $("chkProAutoStop").checked }));
     $("chkKeepFreeWarm").addEventListener("change", () => saveConfigPatch({ keep_free_warm: $("chkKeepFreeWarm").checked }));
+    $("chkParallelAccounts").addEventListener("change", () => saveConfigPatch({ parallel_accounts: $("chkParallelAccounts").checked }));
     $("chkUseSpk").addEventListener("change", () => {
       saveConfigPatch({ use_spk: $("chkUseSpk").checked });
       syncPresetHighlight();
@@ -835,6 +1039,44 @@
       }
     });
 
+    function uploadFilesWithProgress(fileList) {
+      return new Promise((resolve, reject) => {
+        const fd = new FormData();
+        for (const f of fileList) fd.append("files", f);
+        const box = $("uploadProgressBox");
+        const fill = $("uploadProgressFill");
+        const txt = $("uploadProgressText");
+        if (box && fill && txt) {
+          fill.style.width = "0%";
+          txt.textContent = "上传中 0%...";
+          box.classList.remove("hidden");
+        }
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/a2t/upload");
+        xhr.upload.addEventListener("progress", (ev) => {
+          if (!ev.lengthComputable || !fill || !txt) return;
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          fill.style.width = `${pct}%`;
+          txt.textContent = pct >= 100 ? "上传完成，正在探测音视频时长..." : `上传中 ${pct}%`;
+        });
+        xhr.addEventListener("load", () => {
+          if (box) box.classList.add("hidden");
+          let data = null;
+          try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) { data = null; }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(data || {});
+          } else {
+            reject(new Error((data && (data.detail || data.error)) || `上传失败 (${xhr.status})`));
+          }
+        });
+        xhr.addEventListener("error", () => {
+          if (box) box.classList.add("hidden");
+          reject(new Error("上传网络异常，请检查本地服务状态"));
+        });
+        xhr.send(fd);
+      });
+    }
+
     const dz = $("dropZone");
     dz.addEventListener("click", () => $("btnPickFiles").click());
     dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
@@ -843,11 +1085,9 @@
       e.preventDefault();
       dz.classList.remove("dragover");
       if (!e.dataTransfer || !e.dataTransfer.files.length) return;
-      const fd = new FormData();
-      for (const f of e.dataTransfer.files) fd.append("files", f);
-      toast("正在接收拖拽文件并探测时长...");
+      toast("正在上传拖拽文件并探测时长...");
       try {
-        const res = await api("/api/a2t/upload", { method: "POST", body: fd });
+        const res = await uploadFilesWithProgress(e.dataTransfer.files);
         if (res.files) {
           state.pickedFiles.push(...res.files);
           renderPickedFiles();
@@ -861,13 +1101,12 @@
     $("fileInputHidden").addEventListener("change", async (e) => {
       const files = e.target.files;
       if (!files || !files.length) return;
-      const fd = new FormData();
-      for (const f of files) fd.append("files", f);
       try {
-        const res = await api("/api/a2t/upload", { method: "POST", body: fd });
+        const res = await uploadFilesWithProgress(files);
         if (res.files) {
           state.pickedFiles.push(...res.files);
           renderPickedFiles();
+          toast(`已添加 ${res.files.length} 个文件`);
         }
       } catch (err) {
         toast(err.message, 4000);
@@ -878,13 +1117,26 @@
     $("btnStartJob").addEventListener("click", () => submitJob(false));
     $("btnRefreshAccounts").addEventListener("click", () => refreshAccounts(true));
     $("btnStopAllRuntimes").addEventListener("click", async () => {
+      const activeJobsCount = state.jobs.filter((j) => !["completed", "failed", "cancelled"].includes(j.status)).length;
+      const runtimeCount = state.runtimes.length;
+      const confirmed = await showConfirm({
+        title: "释放全部云端运行时",
+        message: `当前共有 ${runtimeCount} 个活跃运行时、${activeJobsCount} 个进行中的任务。确认立即释放全部运行时并中止在途任务吗？`,
+        okText: "确认释放全部",
+        okClass: "btn btn-danger",
+      });
+      if (!confirmed) return;
       try {
         await api("/api/runtimes/stop-all", { method: "POST" });
         toast("🛑 已请求释放全部云端运行时。");
         await refreshAccounts(true);
       } catch (e) {
-        toast(e.message);
+        toast(e.message, 4000);
       }
+    });
+
+    $("btnRetryConnect").addEventListener("click", async () => {
+      await Promise.all([refreshHealthAndHotwords(), pollJobs(), refreshAccounts(false)]);
     });
 
     $("tabViewMonitor").addEventListener("click", () => switchView("monitor"));
@@ -1076,8 +1328,42 @@
       submitJob(true);
     });
 
+    // Confirm modal
+    $("btnConfirmCancel").addEventListener("click", () => closeConfirm(false));
+    $("btnConfirmOk").addEventListener("click", () => closeConfirm(true));
+
     document.querySelectorAll(".modal-close").forEach((btn) => {
       btn.addEventListener("click", () => $(btn.dataset.close).classList.add("hidden"));
+    });
+
+    // Backdrop click to close any modal
+    document.querySelectorAll(".modal").forEach((modal) => {
+      modal.addEventListener("click", (e) => {
+        if (e.target !== modal) return;
+        if (modal.id === "modalConfirm") closeConfirm(false);
+        else modal.classList.add("hidden");
+      });
+    });
+
+    // Escape key closes topmost visible modal
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (!$("modalConfirm").classList.contains("hidden")) {
+        closeConfirm(false);
+      } else if (!$("modalConflict").classList.contains("hidden")) {
+        $("modalConflict").classList.add("hidden");
+      } else if (!$("modalBindAccount").classList.contains("hidden")) {
+        $("modalBindAccount").classList.add("hidden");
+      } else if (!$("modalHotwords").classList.contains("hidden")) {
+        $("modalHotwords").classList.add("hidden");
+      }
+    });
+
+    // Warn before unloading tab with unsaved review edits
+    window.addEventListener("beforeunload", (e) => {
+      if (!state.reviewDirty) return;
+      e.preventDefault();
+      e.returnValue = "";
     });
   }
 

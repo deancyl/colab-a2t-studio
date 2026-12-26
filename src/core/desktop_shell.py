@@ -164,6 +164,7 @@ def create_shell_app(
     startup_build_id: str,
     on_open_gui: Optional[Callable[[str], Any]] = None,
     on_cleanup_runtime: Optional[Callable[[], Any]] = None,
+    config_validator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> FastAPI:
     """Create FastAPI app with common health, accounts, runtime control, and Win32 system endpoints."""
     api = FastAPI(title=shell_cfg.app_title, version="1.0.0")
@@ -258,8 +259,15 @@ def create_shell_app(
     def api_update_config(payload: Dict[str, Any]):
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="配置载荷必须为 JSON 对象")
-        saved = _persist_local_overrides(payload)
-        return {"ok": True, "saved": saved}
+        allowed_updates = {k: v for k, v in payload.items() if k in shell_cfg.local_override_keys}
+        ignored_keys = sorted(k for k in payload.keys() if k not in shell_cfg.local_override_keys)
+        if config_validator is not None and allowed_updates:
+            try:
+                allowed_updates = config_validator(allowed_updates)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        saved = _persist_local_overrides(allowed_updates)
+        return {"ok": True, "saved": saved, "ignored_keys": ignored_keys}
 
     @api.get("/api/accounts")
     def api_accounts(refresh: bool = Query(default=False)):

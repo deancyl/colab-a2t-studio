@@ -67,15 +67,20 @@ try {
         }
     }
 
-    # 内置 FunASR 语音转文字引擎 (SSOT: funasr_transcribe.py)
+    # 内置多引擎语音转文字脚本 (SSOT: funasr_transcribe.py / sherpa_transcribe.py / qwen3_asr_transcribe.py)
     $ExamplesDir = Join-Path $BridgeRoot "examples"
     if (-not (Test-Path (Join-Path $ExamplesDir "funasr_transcribe.py"))) {
         $ExamplesDir = Join-Path $ScriptDir "vendor\colab-a2t-engine"
     }
     $VendorEngineDir = Join-Path $StageDir "vendor\colab-a2t-engine"
-    if (Test-Path (Join-Path $ExamplesDir "funasr_transcribe.py")) {
-        New-Item -ItemType Directory -Path $VendorEngineDir -Force | Out-Null
-        Copy-Item (Join-Path $ExamplesDir "funasr_transcribe.py") -Destination (Join-Path $VendorEngineDir "funasr_transcribe.py") -Force
+    foreach ($engFile in @("funasr_transcribe.py", "sherpa_transcribe.py", "qwen3_asr_transcribe.py")) {
+        $srcEng = Join-Path $ExamplesDir $engFile
+        if (Test-Path $srcEng) {
+            if (-not (Test-Path $VendorEngineDir)) {
+                New-Item -ItemType Directory -Path $VendorEngineDir -Force | Out-Null
+            }
+            Copy-Item $srcEng -Destination (Join-Path $VendorEngineDir $engFile) -Force
+        }
     }
 
     if (Test-Path $OutZip) { Remove-Item $OutZip -Force }

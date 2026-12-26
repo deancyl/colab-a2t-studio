@@ -25,13 +25,18 @@
     </div>
   </header>
 
+  <div id="disconnectBanner" class="disconnect-banner hidden" role="alert">
+    <span>🔌 本地服务已断联，请检查后台或重新启动。</span>
+    <button id="btnRetryConnect" class="btn btn-ghost btn-xs">立即重连</button>
+  </div>
+
   <div id="restartBanner" class="restart-banner hidden">
     <span>🔄 检测到本地程序代码已更新，建议关闭并在托盘或桌面快捷方式重新启动以加载最新功能。</span>
     <button id="btnDismissRestartBanner" class="btn btn-ghost btn-xs">稍后</button>
   </div>
 
   <div id="cliUpgradeBanner" class="cli-banner hidden">
-    <span>⚠️ 检测到当前 <code id="cliVerText">google-colab-cli</code> 低于 <code>0.8.1</code>，12 月 2 日起 Colab 会拒绝旧版 CLI 的 SSH/端口连接。建议运行 <code>.\install.ps1</code> 升级至 <code>>=0.8.1</code>。</span>
+    <span>⚠️ 检测到当前 <code id="cliVerText">google-colab-cli</code> 低于 <code>0.8.1</code>，Colab 已拒绝旧版 CLI 的 SSH/端口连接。建议运行 <code>.\install.ps1</code> 升级至 <code>>=0.8.1</code>。</span>
     <button id="btnDismissCliBanner" class="btn btn-ghost btn-xs">忽略</button>
   </div>
 
@@ -46,8 +51,14 @@
         <div id="dropZone" class="drop-zone">
           <div class="drop-icon">🎵</div>
           <div class="drop-text">拖拽音视频或 .zip 到此处，或点击上方「选择本地文件」</div>
-          <div class="drop-hint">支持 WAV / M4A / MP3 / FLAC / MP4 / MKV / ZIP（多文件自动打包提速）</div>
-          <input id="fileInputHidden" type="file" multiple hidden accept=".wav,.m4a,.mp3,.flac,.ogg,.aac,.opus,.mp4,.mkv,.mov,.webm,.avi,.zip" />
+          <div class="drop-hint">支持 WAV / M4A / MP3 / FLAC / WMA / MP4 / MKV / M4V / TS / ZIP（多文件自动打包提速）</div>
+          <input id="fileInputHidden" type="file" multiple hidden accept=".wav,.m4a,.mp3,.flac,.ogg,.aac,.opus,.wma,.mp4,.mkv,.mov,.webm,.avi,.m4v,.ts,.zip" />
+        </div>
+        <div id="uploadProgressBox" class="upload-progress hidden">
+          <div class="upload-progress-track">
+            <div id="uploadProgressFill" class="upload-progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="uploadProgressText" class="upload-progress-text">上传中 0%</div>
         </div>
         <div id="selectedFilesList" class="file-list"></div>
         <div id="routePreviewBar" class="route-preview hidden"></div>
@@ -88,25 +99,37 @@
         </div>
 
         <div id="freeOptionsBox" class="option-block">
-          <label class="field-label">免费硬件路由策略</label>
+          <label class="field-label" for="selFreeStrategy">免费硬件路由策略</label>
           <select id="selFreeStrategy" class="select">
-            <option value="auto">智能路由（≤15分钟优先 CPU，>15分钟优先 T4 + 503 自动回退 CPU）</option>
+            <option id="optFreeStrategyAuto" value="auto">智能路由（≤15分钟优先 CPU，>15分钟优先 T4 + 503 自动回退 CPU）</option>
             <option value="cpu">强制免费 CPU（0 排队免抢卡，支持指定单号稳定跑）</option>
             <option value="t4">优先免费 T4 GPU（极速，满载自动降级 CPU）</option>
           </select>
         </div>
 
         <div id="proOptionsBox" class="option-block hidden">
-          <label class="field-label">Pro GPU 规格</label>
+          <label class="field-label" for="selProGpu">Pro GPU 规格</label>
           <select id="selProGpu" class="select">
-            <option value="T4">NVIDIA T4（性价比高，RTF ~0.07）</option>
-            <option value="L4">NVIDIA L4（高速，RTF ~0.05，不可用自动回退 T4）</option>
+            <option value="T4">NVIDIA T4（性价比高，约 1 分钟转完 14 分钟音频）</option>
+            <option value="L4">NVIDIA L4（高速，约 1 分钟转完 20 分钟音频，不可用自动回退 T4）</option>
             <option value="A100">NVIDIA A100（40GB/80GB 消耗速率不同，以实际分配为准）</option>
           </select>
           <label class="check-row">
             <input id="chkProAutoStop" type="checkbox" checked />
             <span>完片立即停机止费（取消勾选则进入 3 分钟宽限期自动停机）</span>
           </label>
+        </div>
+
+        <div class="option-block">
+          <label class="field-label" for="selAsrEngine">识别引擎（模型）</label>
+          <select id="selAsrEngine" class="select">
+            <option value="auto">智能推荐（默认：CPU 走极速 / 热词走增强）</option>
+            <option value="funasr">经典稳态（Paraformer-zh）</option>
+            <option value="seaco">强热词增强（SeACo-Paraformer）</option>
+            <option value="sherpa">Free CPU 极速（SenseVoice INT8，免排队）</option>
+            <option value="qwen3">旗舰方言/中英（Qwen3-ASR，仅 GPU 实验）</option>
+          </select>
+          <div id="asrEngineHint" class="engine-hint hidden"></div>
         </div>
 
         <div class="option-block">
@@ -125,21 +148,27 @@
               <input id="chkUseSpk" type="checkbox" checked />
               <span>启用说话人分离（cam++，适合会议/访谈；单人独白关闭可提速）</span>
             </label>
-            <label class="check-row">
-              <input id="chkKeepFreeWarm" type="checkbox" checked />
-              <span>转写完成后保留免费热机（续转下一批免重装依赖）</span>
-            </label>
+            <div id="rowKeepFreeWarm" class="linked-option">
+              <label class="check-row">
+                <input id="chkKeepFreeWarm" type="checkbox" checked />
+                <span>转写完成后保留免费热机（续转下一批免重装依赖）</span>
+              </label>
+              <div id="hintKeepFreeWarm" class="option-sub-hint hidden"></div>
+            </div>
             <label class="check-row">
               <input id="chkParallelAccounts" type="checkbox" checked />
               <span>多文件时按勾选账号均衡并发转写</span>
             </label>
-            <div class="wait-gpu-row">
-              <label class="check-inline">
-                <input id="chkWaitGpuEnabled" type="checkbox" checked />
-                <span>没卡时低频排队等 GPU（每分钟问一次，不烧算力），上限</span>
-              </label>
-              <input id="inpWaitGpuMaxMin" class="input input-num" type="number" min="1" max="120" value="30" />
-              <span class="hint">分钟</span>
+            <div id="rowWaitGpu" class="linked-option">
+              <div class="wait-gpu-row">
+                <label class="check-inline">
+                  <input id="chkWaitGpuEnabled" type="checkbox" checked />
+                  <span>没卡时低频排队等 GPU（每分钟问一次，不烧算力），上限</span>
+                </label>
+                <input id="inpWaitGpuMaxMin" class="input input-num" type="number" min="1" max="120" value="30" />
+                <span class="hint">分钟</span>
+              </div>
+              <div id="hintWaitGpu" class="option-sub-hint hidden"></div>
             </div>
           </div>
         </details>
@@ -265,10 +294,10 @@
   </main>
 
   <!-- Modal: Hotwords Editor -->
-  <div id="modalHotwords" class="modal hidden">
+  <div id="modalHotwords" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalHotwordsTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>📝 专属热词本（提高专有名词/人名识别率）</h3>
+        <h3 id="modalHotwordsTitle">📝 专属热词本（提高专有名词/人名识别率）</h3>
         <button class="btn btn-ghost btn-xs modal-close" data-close="modalHotwords">✕</button>
       </div>
       <div class="modal-body">
@@ -283,10 +312,10 @@
   </div>
 
   <!-- Modal: Bind Google Account -->
-  <div id="modalBindAccount" class="modal hidden">
+  <div id="modalBindAccount" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalBindAccountTitle">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>🔗 绑定 Google Colab 账号</h3>
+        <h3 id="modalBindAccountTitle">🔗 绑定 Google Colab 账号</h3>
         <button class="btn btn-ghost btn-xs modal-close" data-close="modalBindAccount">✕</button>
       </div>
       <div class="modal-body">
@@ -318,10 +347,10 @@
   </div>
 
   <!-- Modal: Conflict Guard -->
-  <div id="modalConflict" class="modal hidden">
+  <div id="modalConflict" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalConflictTitle">
     <div class="modal-card modal-sm">
       <div class="modal-head">
-        <h3>⚠️ 检测到进行中的任务</h3>
+        <h3 id="modalConflictTitle">⚠️ 检测到进行中的任务</h3>
       </div>
       <div class="modal-body">
         <p id="conflictMsgText"></p>
@@ -329,6 +358,22 @@
       <div class="modal-foot">
         <button id="btnConflictCancel" class="btn btn-primary">取消（保留原任务）</button>
         <button id="btnConflictProceed" class="btn btn-ghost">确认并行发起</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Generic Confirm Dialog -->
+  <div id="modalConfirm" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <h3 id="confirmModalTitle">请确认操作</h3>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalText"></p>
+      </div>
+      <div class="modal-foot">
+        <button id="btnConfirmCancel" class="btn btn-primary">取消</button>
+        <button id="btnConfirmOk" class="btn btn-danger">确认</button>
       </div>
     </div>
   </div>

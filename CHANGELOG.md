@@ -4,6 +4,34 @@
 
 ---
 
+## v1.2.0 (2026-12-27) — 远端契约修复、多引擎极速升级（SeACo / SenseVoice INT8 / Qwen3-ASR）与 WebUI 全面打磨
+
+本次更新基于全配置闭环测试、WebUI 易用性审计与 2025–2026 开源 ASR 调研，一次性落地了 **P0 阻断修复 + P1 提质提速 + P2 旗舰引擎与细节打磨**（全量回归测试由 `20/20` 扩充至 `25/25` 全部通过）。
+
+### 1. 真实联调双契约阻断修复（P0）
+- **彻底解决真机转写“卡空熔断”与“字幕/说话人为空”两个致命问题**：此前单测里用了简化 Mock 数据，掩盖了真实远端脚本与本地解析器之间的格式错位（多行 JSON 状态读成空响应、结果里的 `sentences`/`spk` 字段没被识别导致 SRT/VTT 导出为空）。现在已全面双格式兼容，并补充了真实远端输出固件的回归单测，同时审校台保存字幕改为原子写入防断电写坏文件。
+  - *技术细节*：在 `src/modules/a2t/job_manager.py` 新增 `_extract_status_payload()`，使用 `json.JSONDecoder().raw_decode` 解析 `=== FUNASR_TRANSCRIBE_STATUS ===` 后的多行 `indent=2` JSON，同时兼容 `state`/`status`、`log_tail`/`tail`，并将 `crashed_or_exited` 判定为快速失败触发 Pro 停机止费；新增 `_normalize_transcript_segments()` 统一兼容 `sentences`/`segments` 与 `spk`/`speaker`；新增 `_atomic_write_text()`（`.tmp` + `fsync` + `atomic_replace_with_retry`）用于 `save_job_review`。
+
+### 2. 配置校验、零值修复与多词热词保真（P1）
+- **乱填配置不再把后续任务搞崩，填 `0` 也不再偷偷变回默认值**：现在保存配置时会严格检查类型、枚举和数值范围，填错了立刻弹明确中文提示；像“空闲 `0` 秒立即停机”“超过 `0` 分钟直接上 T4”这类设置真正按 `0` 生效；同时修复了 `"Google Colab"` 这类含空格热词被拆成两个词的 Bug。
+  - *技术细节*：`src/core/desktop_shell.py` 为 `create_shell_app` 增加 `config_validator` 回调，`POST /api/config` 返回 `ignored_keys` 列表并在非法值时返回 HTTP `400`；`src/main.py` 在 `local_override_keys` 新增 `parallel_accounts`、`asr_engine` 并注入 `validate_a2t_config`（排除 `bool` 冒充数字）；`config/config.json` 移除死配置 `heartbeat_interval_sec`；全面修复 `job_manager.py`、`engine_bridge.py`、`router.py`、`runtime_provisioner.py` 中的 `or default` 吞零值问题；热词透传保留 `ASR_HOTWORDS` 同时新增 `ASR_HOTWORDS_B64`（按行 UTF-8 Base64）。
+- **音视频支持扩展名全链路统一**：补齐 `.avi`、`.m4v`、`.ts`（共 15 种音视频扩展名），前端 `accept`、后端路由与全部 3 个远端引擎脚本完全对齐，上传压缩包不再静默跳过。
+
+### 3. 五档识别引擎升级：Free CPU 提速、热词增强与旗舰试点（P1 / P2）
+- **界面新增大白话「识别引擎」选择器，默认智能帮你挑最优引擎**：
+  - `智能推荐`（`auto`）：免费 CPU 自动走轻量极速的 `sherpa`（SenseVoice INT8），GPU 且有热词自动走强热词 `seaco`，其余走经典稳态 `funasr`；
+  - `强热词增强`（`seaco`）：原地接入 **SeACo-Paraformer**（零幻觉，专业术语召回显著优于普通 Paraformer-zh）；
+  - `Free CPU 极速`（`sherpa`）：独立 **sherpa-onnx** 脚本（`SenseVoice-Small INT8` 自带标点/ITN + `Silero-VAD` + 免 HF Token 说话人分离），免重装 PyTorch，大幅缩短冷启动与 CPU 转写耗时；
+  - `旗舰方言/中英`（`qwen3`）：实验性接入 **Qwen3-ASR-1.7B/0.6B + ForcedAligner-0.6B**（含 28s VAD 防幻觉分片与 Prompt 热词偏置；纯 CPU 下主动拦截提示需 GPU）。
+  - *技术细节*：`engine_bridge.py` 新增 `VALID_ASR_ENGINES` / `ASR_ENGINE_SCRIPTS` / `resolve_asr_engine()` / `resolve_engine_script()`；配套升级 `tools/colab-bridge/examples/funasr_transcribe.py`（支持 `ASR_ENGINE=auto|funasr|seaco` 与 `ASR_HOTWORDS_B64`），新增 `sherpa_transcribe.py` 与 `qwen3_asr_transcribe.py`（针对 T4 SM75 强制 `torch.float16 + sdpa`，严禁安装 `flash-attn`）；`export-portable.ps1` 同步打包全部 3 个引擎脚本。
+
+### 4. WebUI 易用性、防呆与视觉体验全面打磨（P0 / P1 / P2）
+- **高危按钮防误触与三态一致**：「释放全部运行时」与账号卡片单号「释放」均接入统一自定义确认弹窗 `#modalConfirm`（默认焦点在「取消」，显示活跃实例数与在途任务数）；解绑账号、删除任务告别原生 `window.confirm`；「多账号并行」开关重启不再丢失；修复 `formDirty` 锁死，切 Free/Pro 标签页会自动勾选首个可用账号。
+- **窄屏不再裁切、断联与丢稿有保护**：新增 `@media (max-width: 1024px)` 单列响应式布局与顶栏折行；纯 CPU / Pro 模式下自动联动禁用无关选项并附说明；`free_cpu_max_minutes` 策略文案动态跟随配置；审校台切历史任务或关页（`beforeunload`）自动防丢稿；轮询连续失败 `≥2` 次弹出顶栏断联横幅（附「立即重连」按钮）。
+- **视觉与上传细节**：主按钮对比度加深达 WCAG AA（`#2563eb` / `#047857`）；大文件拖拽/选择上传改用 XHR 显示实时百分比进度条；全部 4 个弹窗补齐 `role="dialog" aria-modal="true"`、`Escape` 键与点击遮罩关闭；去除 `RTF` 等生硬术语与硬编码日期文案。
+
+---
+
 ## v1.1.3 (2026-12-24) — 远端计费止损加固、核心底座收口与缓存安全清理
 
 本次更新面向长时运行稳定性与工程可维护性，重点补齐云端挂死自动熔断止费、统一核心底座对齐、独立安全缓存清理工具以及 `job_manager` 模块拆分（全量回归测试由 `18/18` 扩充至 `20/20` 全部通过）。

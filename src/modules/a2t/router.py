@@ -150,15 +150,27 @@ def create_a2t_router(
             accs = acc_res.get("accounts") if isinstance(acc_res, dict) else []
         except Exception:
             accs = []
-        route = plan_hardware_route(
-            mode=str(payload.get("mode") or "free"),
-            free_strategy=str(payload.get("free_strategy") or "auto"),
-            pro_gpu=str(payload.get("pro_gpu") or "T4"),
-            total_duration_sec=total_dur,
-            free_cpu_max_minutes=float(payload.get("free_cpu_max_minutes") or cfg.get("free_cpu_max_minutes", 15.0)),
-            available_accounts=accs,
-            selected_accounts=payload.get("selected_accounts") or [],
-        )
+        raw_cpu_max = payload.get("free_cpu_max_minutes")
+        if raw_cpu_max is None:
+            raw_cpu_max = cfg.get("free_cpu_max_minutes")
+        cpu_max_min = 15.0 if raw_cpu_max is None else float(raw_cpu_max)
+        asr_engine = str(payload.get("asr_engine") or cfg.get("asr_engine") or "auto")
+        has_hotwords = bool(payload.get("has_hotwords")) if "has_hotwords" in payload else bool(job_mgr.read_hotwords())
+        try:
+            route = plan_hardware_route(
+                mode=str(payload.get("mode") or cfg.get("preferred_mode") or "free"),
+                free_strategy=str(payload.get("free_strategy") or cfg.get("free_hardware_strategy") or "auto"),
+                pro_gpu=str(payload.get("pro_gpu") or cfg.get("pro_gpu") or "T4"),
+                total_duration_sec=total_dur,
+                free_cpu_max_minutes=cpu_max_min,
+                available_accounts=accs,
+                selected_accounts=payload.get("selected_accounts") or [],
+                asr_engine=asr_engine,
+                has_hotwords=has_hotwords,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        route["parallel_accounts"] = bool(payload.get("parallel_accounts", cfg.get("parallel_accounts", True)))
         return {"ok": True, "total_duration_sec": round(total_dur, 2), "route": route}
 
     @router.get("/hotwords")
@@ -212,22 +224,32 @@ def create_a2t_router(
             raise HTTPException(status_code=503, detail=f"获取 Colab 账号列表失败: {exc}") from exc
 
         try:
+            raw_cpu_max = payload.get("free_cpu_max_minutes")
+            if raw_cpu_max is None:
+                raw_cpu_max = cfg.get("free_cpu_max_minutes")
+            raw_wait_iv = payload.get("wait_gpu_interval_sec")
+            if raw_wait_iv is None:
+                raw_wait_iv = cfg.get("wait_gpu_interval_sec")
+            raw_wait_max = payload.get("wait_gpu_max_minutes")
+            if raw_wait_max is None:
+                raw_wait_max = cfg.get("wait_gpu_max_minutes")
             job = job_mgr.create_job(
                 files=files,
                 mode=mode,
                 free_strategy=free_strategy,
-                free_cpu_max_minutes=float(payload.get("free_cpu_max_minutes") or cfg.get("free_cpu_max_minutes", 15.0)),
+                free_cpu_max_minutes=15.0 if raw_cpu_max is None else float(raw_cpu_max),
                 pro_gpu=pro_gpu,
+                asr_engine=str(payload.get("asr_engine") or cfg.get("asr_engine") or "auto"),
                 selected_accounts=selected_accounts,
                 available_accounts=available_accounts,
                 use_spk=bool(payload.get("use_spk", cfg.get("use_spk", True))),
                 hotwords=payload.get("hotwords"),
                 pro_auto_stop=bool(payload.get("pro_auto_stop", cfg.get("pro_auto_stop", True))),
                 keep_free_warm=bool(payload.get("keep_free_warm", cfg.get("keep_free_warm", True))),
-                parallel_accounts=bool(payload.get("parallel_accounts", True)),
+                parallel_accounts=bool(payload.get("parallel_accounts", cfg.get("parallel_accounts", True))),
                 wait_gpu_enabled=bool(payload.get("wait_gpu_enabled", cfg.get("wait_gpu_enabled", True))),
-                wait_gpu_interval_sec=float(payload.get("wait_gpu_interval_sec", cfg.get("wait_gpu_interval_sec", 60.0))),
-                wait_gpu_max_minutes=float(payload.get("wait_gpu_max_minutes", cfg.get("wait_gpu_max_minutes", 30.0))),
+                wait_gpu_interval_sec=60.0 if raw_wait_iv is None else float(raw_wait_iv),
+                wait_gpu_max_minutes=30.0 if raw_wait_max is None else float(raw_wait_max),
                 wait_gpu_fallback_cpu=bool(payload.get("wait_gpu_fallback_cpu", cfg.get("wait_gpu_fallback_cpu", True))),
                 force_parallel=force_parallel,
             )

@@ -200,8 +200,10 @@ def provision_account_runtime(
     # Phase 1: Try GPU targets (with optional low-frequency waiting_gpu queue on 503/capacity)
     if gpu_targets:
         primary_label = gpu_targets[0]
-        max_wait_sec = max(0.5, float(wait_gpu_max_minutes or 30.0) * 60.0)
-        interval_sec = max(0.05, float(wait_gpu_interval_sec or 60.0))
+        raw_max_min = 30.0 if wait_gpu_max_minutes is None else float(wait_gpu_max_minutes)
+        raw_interval = 60.0 if wait_gpu_interval_sec is None else float(wait_gpu_interval_sec)
+        max_wait_sec = max(0.5, raw_max_min * 60.0)
+        interval_sec = max(0.05, raw_interval)
         wait_started = time.monotonic()
         attempt = 0
 

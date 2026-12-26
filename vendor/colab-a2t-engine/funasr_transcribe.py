@@ -1,9 +1,11 @@
-"""Reusable FunASR (paraformer-zh + fsmn-vad + ct-punc + cam++) meeting ASR pipeline for Google Colab.
+"""Reusable FunASR (paraformer-zh / SeACo-Paraformer + fsmn-vad + ct-punc + cam++) meeting ASR pipeline for Google Colab.
 
 Environment variables:
     ASR_MODE           Execution mode: 'full' (default), 'setup', 'setup_start', 'setup_status',
                        'setup_worker', 'transcribe', 'transcribe_start', 'transcribe_status',
                        or 'transcribe_worker'.
+    ASR_ENGINE         ASR backbone: 'auto' (default: uses 'seaco' when hotwords are present, else 'funasr'),
+                       'funasr' (paraformer-zh), or 'seaco' (SeACo-Paraformer).
     ASR_HUB            Model hub: 'hf' (default, HuggingFace fast CDN with auto-fallback to 'ms'),
                        'ms' (ModelScope), or 'auto'.
     ASR_USE_PUNC       '1' (default) enables ct-punc punctuation model; '0' skips it to save 1.13GB.
@@ -17,8 +19,9 @@ Environment variables:
                        Default: /content/asr_out
     ASR_WORK_DIR       Temporary work directory (default: /content/asr_work).
     ASR_MANAGED_IN_DIR Managed upload root safe for auto-cleanup (default: /content/a2t_in).
-    ASR_HOTWORDS       Space- or newline-separated hotword list (optional).
-    ASR_HOTWORDS_FILE  Path to a UTF-8 hotwords file (optional, merged with ASR_HOTWORDS).
+    ASR_HOTWORDS_B64   Base64-encoded UTF-8 newline-delimited hotwords (preferred; preserves multi-word phrases like "Google Colab").
+    ASR_HOTWORDS       Space- or newline-separated hotword list (optional, legacy fallback).
+    ASR_HOTWORDS_FILE  Path to a UTF-8 hotwords file (optional, merged with ASR_HOTWORDS_B64 / ASR_HOTWORDS).
     ASR_SPK_NUM        Optional integer speaker count hint (preset_spk_num).
     ASR_BATCH_SIZE_S   Batch window in seconds (default: 300 on GPU, 60 on CPU).
     ASR_NCPU           CPU thread count when running on CPU (default: os.cpu_count() or 2).
@@ -31,6 +34,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import importlib
 import json
@@ -65,6 +69,7 @@ WINDOWS_RESERVED_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
+SEACO_MODEL_ID = "iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch"
 HF_MODELS: Dict[str, str] = {
     "model": "funasr/paraformer-zh",
     "vad_model": "funasr/fsmn-vad",
@@ -73,6 +78,18 @@ HF_MODELS: Dict[str, str] = {
 }
 MS_MODELS: Dict[str, str] = {
     "model": "paraformer-zh",
+    "vad_model": "fsmn-vad",
+    "punc_model": "ct-punc",
+    "spk_model": "cam++",
+}
+HF_SEACO_MODELS: Dict[str, str] = {
+    "model": SEACO_MODEL_ID,
+    "vad_model": "funasr/fsmn-vad",
+    "punc_model": "funasr/ct-punc",
+    "spk_model": "funasr/campplus",
+}
+MS_SEACO_MODELS: Dict[str, str] = {
+    "model": SEACO_MODEL_ID,
     "vad_model": "fsmn-vad",
     "punc_model": "ct-punc",
     "spk_model": "cam++",
@@ -90,9 +107,13 @@ SUPPORTED_MEDIA_EXTS = {
     ".mkv",
     ".mov",
     ".webm",
+    ".avi",
+    ".m4v",
+    ".ts",
 }
 _CONSUMED_ENV_KEYS = (
     "ASR_MODE",
+    "ASR_ENGINE",
     "ASR_HUB",
     "ASR_USE_PUNC",
     "ASR_USE_SPK",
@@ -103,6 +124,7 @@ _CONSUMED_ENV_KEYS = (
     "ASR_OUT_DIR",
     "ASR_WORK_DIR",
     "ASR_MANAGED_IN_DIR",
+    "ASR_HOTWORDS_B64",
     "ASR_HOTWORDS",
     "ASR_HOTWORDS_FILE",
     "ASR_SPK_NUM",
@@ -234,7 +256,8 @@ def ensure_dependencies() -> None:
     if missing:
         print(f"[setup] Installing missing packages (preserving preinstalled torch): {missing}", flush=True)
         subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", "-q", *missing]
+            [sys.executable, "-m", "pip", "install", "-q", *missing],
+            timeout=300,
         )
 
 
@@ -253,30 +276,66 @@ def format_srt_time(ms: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{milli:03d}"
 
 
-def load_hotwords() -> str:
-    """Merge ASR_HOTWORDS and ASR_HOTWORDS_FILE, ignoring comments and deduplicating in order."""
-    raw_lines: List[str] = []
+def load_hotwords_list() -> List[str]:
+    """Load deduplicated hotwords prioritizing ASR_HOTWORDS_B64 (preserves multi-word phrases),
+    with backward-compatible fallback/merge for ASR_HOTWORDS and ASR_HOTWORDS_FILE."""
+    seen: set[str] = set()
+    ordered: List[str] = []
+
+    def _add_entry(entry: str) -> None:
+        cleaned = entry.strip()
+        if not cleaned or cleaned.startswith("#"):
+            return
+        if cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+
+    raw_b64 = (os.environ.get("ASR_HOTWORDS_B64") or "").strip()
+    if raw_b64:
+        try:
+            decoded = base64.b64decode(raw_b64.encode("ascii")).decode("utf-8", errors="replace")
+            for line in decoded.splitlines():
+                _add_entry(line)
+        except Exception as exc:
+            print(f"[hotwords] Warning: failed to decode ASR_HOTWORDS_B64 ({exc}); falling back", flush=True)
+
     raw_env = (os.environ.get("ASR_HOTWORDS") or "").strip()
     if raw_env:
-        raw_lines.extend(raw_env.splitlines())
+        for line in raw_env.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            for token in stripped.split():
+                _add_entry(token)
 
     hw_file = (os.environ.get("ASR_HOTWORDS_FILE") or "").strip()
     if hw_file:
         p = Path(hw_file)
         if p.exists():
-            raw_lines.extend(p.read_text(encoding="utf-8-sig").splitlines())
+            for line in p.read_text(encoding="utf-8-sig").splitlines():
+                _add_entry(line)
 
-    seen: set[str] = set()
-    ordered_tokens: List[str] = []
-    for line in raw_lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        for token in stripped.split():
-            if token not in seen:
-                seen.add(token)
-                ordered_tokens.append(token)
-    return " ".join(ordered_tokens)
+    return ordered
+
+
+def load_hotwords() -> str:
+    """Return hotwords as a string (newline-joined if any phrase contains whitespace, else space-joined)."""
+    entries = load_hotwords_list()
+    if not entries:
+        return ""
+    if any(any(ch.isspace() for ch in item) for item in entries):
+        return "\n".join(entries)
+    return " ".join(entries)
+
+
+def resolve_engine(engine_req: str = "auto", hotwords: str = "") -> str:
+    """Resolve ASR_ENGINE ('auto' | 'funasr' | 'seaco') into concrete engine ('funasr' | 'seaco')."""
+    req = (engine_req or "auto").strip().lower()
+    if req not in {"auto", "funasr", "seaco"}:
+        raise ValueError(f"Unsupported ASR_ENGINE: {engine_req!r}. Expected 'auto', 'funasr', or 'seaco'.")
+    if req == "auto":
+        return "seaco" if (hotwords or "").strip() else "funasr"
+    return req
 
 
 def _sanitize_archive_part(part: str) -> str:
@@ -452,7 +511,7 @@ def prepare_audio(input_spec: str, work_dir: Path) -> tuple[Path, float]:
             "pcm_s16le",
             str(wav_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg normalization failed:\n{proc.stderr}")
     else:
@@ -560,6 +619,9 @@ def export_outputs(
     # 4. transcript.json
     json_path = out_dir / "transcript.json"
     payload = {
+        "engine": meta.get("engine", "funasr"),
+        "device": meta.get("device", ""),
+        "duration_sec": meta.get("audio_duration_sec", 0.0),
         "meta": meta,
         "full_text": full_text,
         "sentences": sentences,
@@ -620,6 +682,7 @@ def get_or_load_model(
     device: str,
     *,
     hub: str = "hf",
+    engine: str = "funasr",
     use_punc: bool = True,
     use_spk: bool = True,
     ncpu: Optional[int] = None,
@@ -630,6 +693,9 @@ def get_or_load_model(
     hub_req = (hub or "hf").strip().lower()
     if hub_req not in {"hf", "ms", "auto"}:
         raise ValueError(f"Unsupported ASR_HUB: {hub!r}. Expected 'hf', 'ms', or 'auto'.")
+    engine_norm = (engine or "funasr").strip().lower()
+    if engine_norm not in {"funasr", "seaco"}:
+        raise ValueError(f"Unsupported resolved engine: {engine!r}. Expected 'funasr' or 'seaco'.")
 
     is_cpu = str(device).lower() == "cpu"
     effective_ncpu = _resolve_ncpu(ncpu) if is_cpu else None
@@ -647,6 +713,7 @@ def get_or_load_model(
     if (
         isinstance(cache, dict)
         and cache.get("device") == device
+        and cache.get("engine", "funasr") == engine_norm
         and cache.get("use_punc") == use_punc
         and cache.get("use_spk", True) == use_spk
         and cache.get("ncpu") == effective_ncpu
@@ -654,11 +721,16 @@ def get_or_load_model(
         and (hub_req in {"auto", "hf"} or cache.get("hub") == hub_req)
     ):
         cached_hub = str(cache.get("hub") or hub_req)
-        print(f"[asr] Reusing warm cached FunASR model on {device} (hub={cached_hub})", flush=True)
+        print(f"[asr] Reusing warm cached FunASR ({engine_norm}) model on {device} (hub={cached_hub})", flush=True)
         return cache["model"], 0.0, True, cached_hub
 
+    def _model_table(target_hub: str) -> Dict[str, str]:
+        if engine_norm == "seaco":
+            return HF_SEACO_MODELS if target_hub == "hf" else MS_SEACO_MODELS
+        return HF_MODELS if target_hub == "hf" else MS_MODELS
+
     def _build_kwargs(target_hub: str) -> Dict[str, Any]:
-        table = HF_MODELS if target_hub == "hf" else MS_MODELS
+        table = _model_table(target_hub)
         kw: Dict[str, Any] = {
             "model": table["model"],
             "vad_model": table["vad_model"],
@@ -677,11 +749,12 @@ def get_or_load_model(
     def _load_with_optional_offline(target_hub: str) -> Any:
         kw = _build_kwargs(target_hub)
         if target_hub == "hf":
-            required_repos = [HF_MODELS["model"], HF_MODELS["vad_model"]]
+            table = _model_table("hf")
+            required_repos = [table["model"], table["vad_model"]]
             if use_punc:
-                required_repos.append(HF_MODELS["punc_model"])
+                required_repos.append(table["punc_model"])
             if use_spk:
-                required_repos.append(HF_MODELS["spk_model"])
+                required_repos.append(table["spk_model"])
             if _hf_cache_has_repos(required_repos):
                 prev_offline = os.environ.get("HF_HUB_OFFLINE")
                 try:
@@ -707,7 +780,8 @@ def get_or_load_model(
         try:
             extra_info = f", ncpu={effective_ncpu}" if effective_ncpu is not None else ""
             print(
-                f"[asr] Loading FunASR models from hub={candidate_hub} (use_punc={use_punc}, use_spk={use_spk}{extra_info})",
+                f"[asr] Loading FunASR ({engine_norm}) models from hub={candidate_hub} "
+                f"(use_punc={use_punc}, use_spk={use_spk}{extra_info})",
                 flush=True,
             )
             model = _load_with_optional_offline(candidate_hub)
@@ -731,6 +805,7 @@ def get_or_load_model(
             "_COLAB_A2T_MODEL_CACHE",
             {
                 "device": device,
+                "engine": engine_norm,
                 "hub": used_hub,
                 "use_punc": use_punc,
                 "use_spk": use_spk,
@@ -758,6 +833,7 @@ def _transcribe_single(
     cleanup_input: bool,
     managed_in_dir: Path,
     hub: str = "hf",
+    engine: str = "auto",
     use_punc: bool = True,
     use_spk: bool = True,
     ncpu: Optional[int] = None,
@@ -766,12 +842,23 @@ def _transcribe_single(
     if use_cuda and hasattr(torch_mod.cuda, "reset_peak_memory_stats"):
         torch_mod.cuda.reset_peak_memory_stats()
 
+    resolved_engine = resolve_engine(engine, hotwords)
     wav_path, audio_duration_sec = prepare_audio(input_spec, work_dir)
-    print(f"[asr] Device={device} ({gpu_name}), audio={wav_path} ({audio_duration_sec:.2f}s)", flush=True)
+    print(
+        f"[asr] Engine={resolved_engine}, Device={device} ({gpu_name}), "
+        f"audio={wav_path} ({audio_duration_sec:.2f}s)",
+        flush=True,
+    )
 
+    hw_tmp_path: Optional[Path] = None
     try:
         model, load_sec, cache_hit, used_hub = get_or_load_model(
-            device, hub=hub, use_punc=use_punc, use_spk=use_spk, ncpu=ncpu
+            device,
+            hub=hub,
+            engine=resolved_engine,
+            use_punc=use_punc,
+            use_spk=use_spk,
+            ncpu=ncpu,
         )
 
         gen_kwargs: Dict[str, Any] = {
@@ -781,7 +868,13 @@ def _transcribe_single(
             "disable_pbar": True,
         }
         if hotwords:
-            gen_kwargs["hotword"] = hotwords
+            if "\n" in hotwords:
+                hw_tmp_path = work_dir / f"hotwords_{uuid.uuid4().hex[:8]}.txt"
+                hw_lines = [ln.strip() for ln in hotwords.splitlines() if ln.strip()]
+                hw_tmp_path.write_text("\n".join(hw_lines) + "\n", encoding="utf-8")
+                gen_kwargs["hotword"] = str(hw_tmp_path)
+            else:
+                gen_kwargs["hotword"] = hotwords
         if use_spk and preset_spk_num is not None:
             gen_kwargs["preset_spk_num"] = preset_spk_num
 
@@ -800,6 +893,7 @@ def _transcribe_single(
         rtf = (infer_sec / audio_duration_sec) if audio_duration_sec > 0 else 0.0
 
         meta: Dict[str, Any] = {
+            "engine": resolved_engine,
             "mode": mode,
             "hub": used_hub,
             "use_punc": use_punc,
@@ -831,6 +925,10 @@ def _transcribe_single(
         if cleanup_input:
             _cleanup_managed_input(input_spec, managed_in_dir)
     finally:
+        if hw_tmp_path is not None:
+            with contextlib.suppress(OSError):
+                if hw_tmp_path.exists():
+                    hw_tmp_path.unlink()
         if cleanup_work:
             temp_wav = work_dir / "normalized_16k.wav"
             with contextlib.suppress(OSError):
@@ -893,6 +991,7 @@ def _run_transcription_job(
     cleanup_input = bool(cfg.get("cleanup_input", True))
     bundle_zip = bool(cfg.get("bundle_zip", True))
     hub = str(cfg.get("hub") or "hf")
+    engine = str(cfg.get("engine") or "auto")
     use_punc = bool(cfg.get("use_punc", True))
     use_spk = bool(cfg.get("use_spk", True))
 
@@ -968,6 +1067,7 @@ def _run_transcription_job(
                 cleanup_input=cleanup_input and not input_is_zip,
                 managed_in_dir=managed_in_dir,
                 hub=hub,
+                engine=engine,
                 use_punc=use_punc,
                 use_spk=use_spk,
                 ncpu=ncpu,
@@ -1046,6 +1146,7 @@ def _run_transcription_job(
                 cleanup_input=cleanup_input and not input_is_zip,
                 managed_in_dir=managed_in_dir,
                 hub=hub,
+                engine=engine,
                 use_punc=use_punc,
                 use_spk=use_spk,
                 ncpu=ncpu,
@@ -1146,6 +1247,7 @@ def main() -> None:
             )
 
         hub = (os.environ.get("ASR_HUB") or "hf").strip().lower()
+        engine_req = (os.environ.get("ASR_ENGINE") or "auto").strip().lower()
         use_punc = _env_flag("ASR_USE_PUNC", default=True)
         use_spk = _env_flag("ASR_USE_SPK", default=True)
         setup_dir = Path(os.environ.get("ASR_SETUP_DIR") or "/content/a2t_setup")
@@ -1193,6 +1295,7 @@ def main() -> None:
             if max_rt:
                 child_env["ASR_MAX_RUNTIME_SEC"] = max_rt
             child_env["ASR_MODE"] = "setup_worker"
+            child_env["ASR_ENGINE"] = engine_req
             child_env["ASR_HUB"] = hub
             child_env["ASR_USE_PUNC"] = "1" if use_punc else "0"
             child_env["ASR_USE_SPK"] = "1" if use_spk else "0"
@@ -1270,8 +1373,9 @@ def main() -> None:
                     50.0,
                     {"device": device, "gpu_name": gpu_name, "hub": hub, "use_punc": use_punc},
                 )
+                setup_engine = resolve_engine(engine_req, load_hotwords())
                 _, load_sec, cache_hit, used_hub = get_or_load_model(
-                    device, hub=hub, use_punc=use_punc, use_spk=use_spk
+                    device, hub=hub, engine=setup_engine, use_punc=use_punc, use_spk=use_spk
                 )
                 _write_setup(
                     "ready",
@@ -1279,6 +1383,7 @@ def main() -> None:
                     100.0,
                     {
                         "ok": True,
+                        "engine": setup_engine,
                         "hub": used_hub,
                         "use_punc": use_punc,
                         "use_spk": use_spk,
@@ -1321,6 +1426,7 @@ def main() -> None:
             ncpu_raw = (os.environ.get("ASR_NCPU") or "").strip()
             job_cfg: Dict[str, Any] = {
                 "mode": "transcribe_worker",
+                "engine": engine_req,
                 "hub": hub,
                 "use_punc": use_punc,
                 "use_spk": use_spk,
@@ -1471,12 +1577,14 @@ def main() -> None:
 
         if mode == "setup":
             _ensure_a2t_dirs(managed_in_dir)
+            setup_engine = resolve_engine(engine_req, load_hotwords())
             _, load_sec, cache_hit, used_hub = get_or_load_model(
-                device, hub=hub, use_punc=use_punc, use_spk=use_spk
+                device, hub=hub, engine=setup_engine, use_punc=use_punc, use_spk=use_spk
             )
             setup_summary = {
                 "ok": True,
                 "mode": mode,
+                "engine": setup_engine,
                 "hub": used_hub,
                 "use_punc": use_punc,
                 "use_spk": use_spk,
@@ -1494,6 +1602,7 @@ def main() -> None:
         ncpu_raw = (os.environ.get("ASR_NCPU") or "").strip()
         sync_cfg: Dict[str, Any] = {
             "mode": mode,
+            "engine": engine_req,
             "hub": hub,
             "use_punc": use_punc,
             "use_spk": use_spk,

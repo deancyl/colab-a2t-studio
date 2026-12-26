@@ -1184,6 +1184,378 @@ class TestEndToEndAPI(unittest.TestCase):
             self.assertIn("熔断止损", str(final_job.get("error") or ""))
             self.assertTrue(any(r.get("account") == "pro_1" for r in adapter.stopped_runtimes))
 
+    def test_v120_real_funasr_multiline_status_and_sentences_schema(self) -> None:
+        """P0 regression: real funasr_transcribe.py multi-line indent=2 status + sentences/spk transcript.json."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            a1 = tdir / "meeting.wav"
+            a1.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            class RealSchemaAdapter(FakeColabAdapter):
+                def exec_code(self, *, account: str, session_name: str, code: str, timeout_sec: float = 300.0, auto_create: bool = False):
+                    if "transcribe_status" in code:
+                        payload = {
+                            "state": "completed",
+                            "stage": "done",
+                            "completed_files": 1,
+                            "total_files": 1,
+                            "current_file": "meeting.wav",
+                            "eta_sec": 0.0,
+                            "pid_alive": False,
+                            "log_tail": ["all done"],
+                        }
+                        return {
+                            "ok": True,
+                            "stdout": "=== FUNASR_TRANSCRIBE_STATUS ===\n" + json.dumps(payload, ensure_ascii=False, indent=2),
+                        }
+                    return super().exec_code(account=account, session_name=session_name, code=code, timeout_sec=timeout_sec, auto_create=auto_create)
+
+                def download_file(self, *, account: str, session_name: str, remote_path: str, local_path: str) -> Dict[str, Any]:
+                    real_transcript = {
+                        "meta": {"engine": "seaco-paraformer", "device": "cuda:0"},
+                        "engine": "seaco-paraformer",
+                        "device": "cuda:0",
+                        "duration_sec": 12.5,
+                        "full_text": "你好，欢迎使用 Google Colab。今天测试多说话人。",
+                        "sentences": [
+                            {"index": 1, "spk": "0", "start_ms": 0, "end_ms": 5000, "text": "你好，欢迎使用 Google Colab。"},
+                            {"index": 2, "spk": "1", "start_ms": 5200, "end_ms": 12500, "text": "今天测试多说话人。"},
+                        ],
+                    }
+                    Path(local_path).write_text(json.dumps(real_transcript, ensure_ascii=False, indent=2), encoding="utf-8")
+                    return {"ok": True}
+
+            adapter = RealSchemaAdapter(accounts=[{"account": "free_1", "tier": "free"}])
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                },
+                adapter_override=adapter,
+            )
+            app.state.job_mgr.poll_interval_sec = 0.01
+            client = TestClient(app)
+
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(a1), "name": "meeting.wav", "duration_sec": 12.5, "size_mb": 0.01}],
+                    "mode": "free",
+                    "free_strategy": "cpu",
+                    "asr_engine": "funasr",
+                    "selected_accounts": ["free_1"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "completed", msg=str(final_job.get("error")))
+            res_item = final_job["results"][0]
+            self.assertEqual(res_item["segment_count"], 2)
+            self.assertEqual(res_item["speakers"], ["0", "1"])
+
+            rev = client.get(f"/api/a2t/jobs/{jid}/result").json()
+            self.assertTrue(rev["ok"])
+            self.assertEqual(len(rev["items"][0]["segments"]), 2)
+            self.assertEqual(rev["items"][0]["speakers"], ["0", "1"])
+
+            fk = res_item["file_key"]
+            sv = client.post(
+                f"/api/a2t/jobs/{jid}/review",
+                json={"file_key": fk, "speaker_map": {"0": "主持人", "1": "嘉宾"}, "text_overrides": {"0": "你好，欢迎使用 Colab A2T。"}},
+            )
+            self.assertEqual(sv.status_code, 200)
+            # Atomic write leaves no stray .tmp files in output dir
+            out_dir = Path(res_item["transcript_json"]).parent
+            self.assertEqual(list(out_dir.glob("*.tmp")), [])
+
+            for fmt in ("txt", "srt", "vtt", "md", "json"):
+                er = client.get(f"/api/a2t/jobs/{jid}/export?fmt={fmt}&file_key={fk}")
+                self.assertEqual(er.status_code, 200)
+                self.assertIn("主持人", er.text)
+                self.assertIn("Colab A2T", er.text)
+
+    def test_v120_remote_crashed_or_exited_state_fails_fast(self) -> None:
+        """P0 regression: remote state='crashed_or_exited' with log_tail fails fast and stops Pro runtime."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            a1 = tdir / "crash.wav"
+            a1.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+            class CrashedStatusAdapter(FakeColabAdapter):
+                def exec_code(self, *, account: str, session_name: str, code: str, timeout_sec: float = 300.0, auto_create: bool = False):
+                    if "transcribe_status" in code:
+                        payload = {
+                            "state": "crashed_or_exited",
+                            "pid_alive": False,
+                            "log_tail": ["line 1", "RuntimeError: CUDA OOM killed"],
+                        }
+                        return {
+                            "ok": True,
+                            "stdout": "=== FUNASR_TRANSCRIBE_STATUS ===\n" + json.dumps(payload, indent=2),
+                        }
+                    return super().exec_code(account=account, session_name=session_name, code=code, timeout_sec=timeout_sec, auto_create=auto_create)
+
+            adapter = CrashedStatusAdapter(accounts=[{"account": "pro_1", "tier": "pro", "ccu_balance": 50.0}])
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                },
+                adapter_override=adapter,
+            )
+            app.state.job_mgr.poll_interval_sec = 0.01
+            client = TestClient(app)
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(a1), "name": "crash.wav", "duration_sec": 20.0, "size_mb": 0.01}],
+                    "mode": "pro",
+                    "pro_gpu": "T4",
+                    "asr_engine": "funasr",
+                    "selected_accounts": ["pro_1"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            final_job = None
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    final_job = jr
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final_job)
+            self.assertEqual(final_job["status"], "failed")
+            self.assertIn("CUDA OOM killed", str(final_job.get("error") or ""))
+            self.assertTrue(any(s.get("account") == "pro_1" for s in adapter.stopped_runtimes))
+
+    def test_v120_config_validation_ignored_keys_and_zero_values(self) -> None:
+        """P1 regression: POST /api/config strict validation, ignored_keys reporting, and zero-value preservation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            cfg_file = tdir / "config.json"
+            cfg_file.write_text(json.dumps({"port": 18805, "pro_post_idle_stop_sec": 0}), encoding="utf-8")
+            adapter = FakeColabAdapter(accounts=[{"account": "free_1", "tier": "free"}])
+            app = create_app(
+                config_file=cfg_file,
+                config_override={
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                    "pro_post_idle_stop_sec": 0,
+                },
+                adapter_override=adapter,
+            )
+            self.assertEqual(app.state.job_mgr.pro_post_idle_stop_sec, 0.0)
+            client = TestClient(app)
+
+            for bad_payload in (
+                {"preferred_mode": "nuclear"},
+                {"free_hardware_strategy": "gpu"},
+                {"pro_gpu": "V100"},
+                {"asr_engine": "unknown_model"},
+                {"free_cpu_max_minutes": -5},
+                {"wait_gpu_max_minutes": "not_a_number"},
+                {"parallel_accounts": "yes"},
+            ):
+                br = client.post("/api/config", json=bad_payload)
+                self.assertEqual(br.status_code, 400, msg=f"Expected 400 for {bad_payload}")
+                self.assertTrue(bool(br.json().get("detail")))
+
+            ok_r = client.post(
+                "/api/config",
+                json={
+                    "parallel_accounts": False,
+                    "asr_engine": "seaco",
+                    "free_cpu_max_minutes": 0,
+                    "max_upload_mb": 9999,
+                },
+            )
+            self.assertEqual(ok_r.status_code, 200)
+            body = ok_r.json()
+            self.assertIn("max_upload_mb", body.get("ignored_keys", []))
+
+            cfg_view = client.get("/api/config").json()["config"]
+            self.assertIs(cfg_view["parallel_accounts"], False)
+            self.assertEqual(cfg_view["asr_engine"], "seaco")
+            self.assertEqual(cfg_view["free_cpu_max_minutes"], 0.0)
+
+            # free_cpu_max_minutes=0 must route 2-min audio to T4 rather than falling back to 15.0 CPU
+            pr = client.post(
+                "/api/a2t/plan-route",
+                json={
+                    "files": [{"name": "short.wav", "duration_sec": 120.0}],
+                    "mode": "free",
+                    "free_strategy": "auto",
+                    "free_cpu_max_minutes": 0,
+                    "selected_accounts": ["free_1"],
+                },
+            )
+            self.assertEqual(pr.status_code, 200)
+            self.assertEqual(pr.json()["route"]["primary_gpu"], "T4")
+
+            # Smoke test static frontend assets & health endpoint
+            self.assertEqual(client.get("/").status_code, 200)
+            self.assertEqual(client.get("/static/app.js").status_code, 200)
+            self.assertEqual(client.get("/static/styles.css").status_code, 200)
+            hr = client.get("/api/health")
+            self.assertEqual(hr.status_code, 200)
+            self.assertIn("buildStale", hr.json())
+
+    def test_v120_hotwords_b64_and_asr_engine_routing(self) -> None:
+        """P1/P2 regression: ASR_HOTWORDS_B64 preserves multi-word phrases & asr_engine routing contract."""
+        import base64
+
+        accs_free = [{"account": "free_1", "tier": "free"}]
+        accs_pro = [{"account": "pro_1", "tier": "pro", "ccu_balance": 50.0}]
+
+        r_cpu = plan_hardware_route(
+            mode="free", free_strategy="cpu", total_duration_sec=60.0, available_accounts=accs_free, asr_engine="auto"
+        )
+        self.assertEqual(r_cpu["asr_engine"], "sherpa")
+
+        r_gpu_hw = plan_hardware_route(
+            mode="pro", pro_gpu="T4", total_duration_sec=60.0, available_accounts=accs_pro, asr_engine="auto", has_hotwords=True
+        )
+        self.assertEqual(r_gpu_hw["asr_engine"], "seaco")
+
+        r_gpu_no_hw = plan_hardware_route(
+            mode="pro", pro_gpu="T4", total_duration_sec=60.0, available_accounts=accs_pro, asr_engine="auto", has_hotwords=False
+        )
+        self.assertEqual(r_gpu_no_hw["asr_engine"], "funasr")
+
+        with self.assertRaises(ValueError):
+            plan_hardware_route(
+                mode="free", free_strategy="cpu", total_duration_sec=60.0, available_accounts=accs_free, asr_engine="qwen3"
+            )
+
+        r_qwen = plan_hardware_route(
+            mode="pro", pro_gpu="T4", total_duration_sec=60.0, available_accounts=accs_pro, asr_engine="qwen3"
+        )
+        self.assertEqual(r_qwen["asr_engine"], "qwen3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_engine = tdir / "funasr_transcribe.py"
+            fake_engine.write_text("# mock\n", encoding="utf-8")
+            a1 = tdir / "hw.wav"
+            a1.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            captured_start_codes: List[str] = []
+
+            class CaptureStartAdapter(FakeColabAdapter):
+                def exec_code(self, *, account: str, session_name: str, code: str, timeout_sec: float = 300.0, auto_create: bool = False):
+                    if "transcribe_start" in code:
+                        captured_start_codes.append(code)
+                    return super().exec_code(account=account, session_name=session_name, code=code, timeout_sec=timeout_sec, auto_create=auto_create)
+
+            adapter = CaptureStartAdapter(accounts=accs_pro)
+            app = create_app(
+                config_override={
+                    "engine_dir": str(fake_engine),
+                    "jobs_dir": str(tdir / "jobs"),
+                    "hotwords_file": str(tdir / "hotwords.txt"),
+                },
+                adapter_override=adapter,
+            )
+            app.state.job_mgr.poll_interval_sec = 0.01
+            client = TestClient(app)
+
+            r = client.post(
+                "/api/a2t/jobs",
+                json={
+                    "files": [{"path": str(a1), "name": "hw.wav", "duration_sec": 30.0, "size_mb": 0.01}],
+                    "mode": "pro",
+                    "pro_gpu": "T4",
+                    "asr_engine": "auto",
+                    "hotwords": ["Google Colab", "FunASR Studio"],
+                    "selected_accounts": ["pro_1"],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job"]["job_id"]
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                jr = client.get(f"/api/a2t/jobs/{jid}").json()["job"]
+                if jr["status"] in {"completed", "failed", "cancelled"}:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(captured_start_codes)
+            expected_b64 = base64.b64encode("Google Colab\nFunASR Studio".encode("utf-8")).decode("ascii")
+            self.assertIn(f"env['ASR_HOTWORDS_B64'] = '{expected_b64}'", captured_start_codes[0])
+            self.assertIn("env['ASR_ENGINE'] = 'seaco'", captured_start_codes[0])
+
+    def test_v120_remote_engines_contract_alignment(self) -> None:
+        """Cross-repo contract test: verify all 3 colab-bridge engine scripts align on exts, B64 hotwords, and helpers."""
+        import base64
+        import importlib.util
+        import os
+
+        from modules.a2t.engine_bridge import SUPPORTED_MEDIA_EXTS as GUI_EXTS
+
+        bridge_examples = Path(__file__).resolve().parents[2] / "colab-bridge" / "examples"
+        if not bridge_examples.is_dir():
+            self.skipTest("colab-bridge/examples not present in workspace")
+
+        def _load_mod(name: str, path: Path):
+            spec = importlib.util.spec_from_file_location(name, str(path))
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        b64_val = base64.b64encode("Google Colab\nSeACo Paraformer".encode("utf-8")).decode("ascii")
+        old_env = {k: os.environ.get(k) for k in ("ASR_HOTWORDS_B64", "ASR_HOTWORDS", "ASR_HOTWORDS_FILE")}
+        try:
+            os.environ["ASR_HOTWORDS_B64"] = b64_val
+            os.environ.pop("ASR_HOTWORDS", None)
+            os.environ.pop("ASR_HOTWORDS_FILE", None)
+
+            for mod_name, fname in (
+                ("_test_funasr_eng", "funasr_transcribe.py"),
+                ("_test_sherpa_eng", "sherpa_transcribe.py"),
+                ("_test_qwen3_eng", "qwen3_asr_transcribe.py"),
+            ):
+                p = bridge_examples / fname
+                self.assertTrue(p.is_file(), msg=f"Missing engine script: {p}")
+                mod = _load_mod(mod_name, p)
+                self.assertEqual(set(mod.SUPPORTED_MEDIA_EXTS), set(GUI_EXTS), msg=f"Ext mismatch in {fname}")
+                hw = mod.load_hotwords_list()
+                self.assertEqual(hw, ["Google Colab", "SeACo Paraformer"], msg=f"B64 hotwords mismatch in {fname}")
+                if fname == "funasr_transcribe.py":
+                    self.assertEqual(mod.resolve_engine("auto", "\n".join(hw)), "seaco")
+                    self.assertEqual(mod.resolve_engine("auto", ""), "funasr")
+                elif fname == "sherpa_transcribe.py":
+                    self.assertEqual(mod.clean_sensevoice_text("<|zh|><|NEUTRAL|>你好世界"), "你好世界")
+                    assigned = mod.assign_speakers_by_overlap(
+                        [{"start_ms": 0, "end_ms": 3000, "text": "hello"}],
+                        [{"start_ms": 0, "end_ms": 2500, "spk": "0"}, {"start_ms": 2600, "end_ms": 4000, "spk": "1"}],
+                    )
+                    self.assertEqual(assigned[0]["spk"], "0")
+                elif fname == "qwen3_asr_transcribe.py":
+                    ctx = mod.build_hotword_context(hw)
+                    self.assertIn("Google Colab", ctx)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
